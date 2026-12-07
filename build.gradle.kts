@@ -74,7 +74,7 @@ spmod {
     PluginClass = "com.antigravity.spw.enhanced.EnhancedPlaybackPlugin"
     PluginId = "com.antigravity.spw.enhancedplayback"
     PluginName = "SPW Enhanced Playback"
-    PluginProvider = "张起灵"
+    PluginProvider = "KylinZhangQAQ"
     PluginVersion = project.version.toString()
     PluginDescription = "Salt Player for Windows 综合增强插件：播放进度记忆、底栏歌曲名称自动滚动、底栏迷你歌词模式（兼容 SPW-Lyrics）。"
     PluginOpenSourceUrl = "https://github.com/KylinZhangQAQ/SaltPlayerEnhancedControls"
