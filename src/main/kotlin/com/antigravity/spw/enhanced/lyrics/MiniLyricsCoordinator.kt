@@ -252,9 +252,9 @@ class MiniLyricsCoordinator(
             cfg: MiniLyricsConfig,
             fallbackSubtitle: String
         ): Pair<String, String> {
-            val original = line.text.trim()
-            val translation = line.translation?.trim().orEmpty()
-            val roman = line.transliteration?.trim().orEmpty()
+            val original = line.text.trim().takeUnless { LyricsParser.isEmptyPlaceholder(it) }.orEmpty()
+            val translation = LyricsParser.sanitizeSecondaryText(line.translation).orEmpty()
+            val roman = LyricsParser.sanitizeSecondaryText(line.transliteration).orEmpty()
 
             if (original.isEmpty()) {
                 val onlySub = when {

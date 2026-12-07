@@ -2,6 +2,7 @@
 .gradle/
 .kotlin/
 build/
+dist/
 gradlecache/
 !gradle/wrapper/gradle-wrapper.jar
 

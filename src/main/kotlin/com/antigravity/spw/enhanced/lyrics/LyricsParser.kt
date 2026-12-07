@@ -18,6 +18,19 @@ object LyricsParser {
 
     private val LRC_TAG_REGEX = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?]""")
     private val WORD_TAG_REGEX = Regex("""<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>""")
+    // QQ 音乐等平台在部分翻译歌词中以 "//"（及全角或带空格变体）表示"该行无翻译"的协议占位符
+    private val EMPTY_PLACEHOLDER_REGEX = Regex("""^[/／]+(?:\s*[/／]+)*$""")
+
+    internal fun isEmptyPlaceholder(raw: String?): Boolean {
+        val trimmed = raw?.trim().orEmpty()
+        return trimmed.isEmpty() || EMPTY_PLACEHOLDER_REGEX.matches(trimmed)
+    }
+
+    internal fun sanitizeSecondaryText(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || EMPTY_PLACEHOLDER_REGEX.matches(trimmed)) return null
+        return trimmed
+    }
 
     fun fromWorkshopLines(lines: List<PlaybackExtensionPoint.LyricsLine>): List<LyricLine> {
         if (lines.isEmpty()) return emptyList()
@@ -28,11 +41,12 @@ object LyricsParser {
                 LyricWord(cell.startTime, cell.endTime, cell.text)
             }
             val resolvedText = main.ifEmpty { words.joinToString("") { it.text }.trim() }
+            if (isEmptyPlaceholder(resolvedText)) return@mapNotNull null
             LyricLine(
                 startMs = line.startTime.coerceAtLeast(0L),
                 endMs = line.endTime.coerceAtLeast(line.startTime),
                 text = resolvedText,
-                translation = line.pureSubText?.trim()?.takeIf { it.isNotEmpty() },
+                translation = sanitizeSecondaryText(line.pureSubText),
                 transliteration = null,
                 words = words
             )
@@ -43,12 +57,12 @@ object LyricsParser {
         line ?: return null
         val words = line.lyricsCells.map { LyricWord(it.startTime, it.endTime, it.text) }
         val main = line.pureMainText.trim().ifEmpty { words.joinToString("") { it.text }.trim() }
-        if (main.isEmpty()) return null
+        if (isEmptyPlaceholder(main)) return null
         return LyricLine(
             startMs = line.startTime.coerceAtLeast(0L),
             endMs = line.endTime.coerceAtLeast(line.startTime),
             text = main,
-            translation = line.pureSubText?.trim()?.takeIf { it.isNotEmpty() },
+            translation = sanitizeSecondaryText(line.pureSubText),
             transliteration = null,
             words = words
         )
@@ -96,12 +110,10 @@ object LyricsParser {
                             val content = el.textContent.orEmpty()
                             when (role) {
                                 "x-translation" -> {
-                                    val t = content.trim()
-                                    if (t.isNotEmpty()) translation = t
+                                    sanitizeSecondaryText(content)?.let { translation = it }
                                 }
                                 "x-roman" -> {
-                                    val r = content.trim()
-                                    if (r.isNotEmpty()) transliteration = r
+                                    sanitizeSecondaryText(content)?.let { transliteration = it }
                                 }
                                 "x-bg" -> {
                                     // 背景人声不混入主行文本，保持底栏简洁可读
@@ -128,7 +140,7 @@ object LyricsParser {
                 }
 
                 val text = mainBuilder.toString().replace(Regex("\\s+"), " ").trim()
-                if (text.isNotEmpty()) {
+                if (!isEmptyPlaceholder(text)) {
                     result.add(
                         LyricLine(
                             startMs = startMs,
@@ -196,7 +208,16 @@ object LyricsParser {
         rawEntries.sortBy { it.startMs }
 
         // 3. 合并同时间戳的多行（SPW SPL 规范：首行为原文，次行为翻译，第三行为音译）
-        val merged = ArrayList<LyricLine>()
+        //    同时识别并清洗无翻译占位符（如 QQ 音乐的 "//"），避免误显示或槽位错位
+        data class PendingLine(
+            val startMs: Long,
+            val explicitEndMs: Long?,
+            val text: String,
+            val translation: String?,
+            val transliteration: String?,
+            val words: List<LyricWord>
+        )
+        val pending = ArrayList<PendingLine>()
         var i = 0
         while (i < rawEntries.size) {
             val ts = rawEntries[i].startMs
@@ -205,24 +226,43 @@ object LyricsParser {
                 j++
             }
             val group = rawEntries.subList(i, j)
-            // 优先选带逐字或带显式结束时间的作为原文主行，否则取首行
-            val primary = group.firstOrNull { it.words.isNotEmpty() || it.explicitEndMs != null } ?: group[0]
+            i = j
+
+            // 优先选非占位符且带逐字/显式结束时间的作为原文主行；若整组均为占位符则跳过
+            val primary = group.firstOrNull { !isEmptyPlaceholder(it.text) && (it.words.isNotEmpty() || it.explicitEndMs != null) }
+                ?: group.firstOrNull { !isEmptyPlaceholder(it.text) }
+                ?: continue
             val extras = group.filter { it !== primary && it.text != primary.text }
-            val translation = extras.getOrNull(0)?.text
-            val transliteration = extras.getOrNull(1)?.text
-            val nextTs = if (j < rawEntries.size) rawEntries[j].startMs else ts + 5_000L
-            val resolvedEnd = primary.explicitEndMs?.coerceAtLeast(ts) ?: nextTs.coerceAtLeast(ts)
-            merged.add(
-                LyricLine(
+            // 按原始槽位清洗：槽 0 为翻译、槽 1 为音译，避免空翻译占位符导致音译错位进入翻译槽
+            val translation = sanitizeSecondaryText(extras.getOrNull(0)?.text)
+            val transliteration = sanitizeSecondaryText(extras.getOrNull(1)?.text)
+            pending.add(
+                PendingLine(
                     startMs = ts,
-                    endMs = resolvedEnd,
+                    explicitEndMs = primary.explicitEndMs,
                     text = primary.text,
                     translation = translation,
                     transliteration = transliteration,
                     words = primary.words
                 )
             )
-            i = j
+        }
+
+        val merged = ArrayList<LyricLine>(pending.size)
+        for (idx in pending.indices) {
+            val item = pending[idx]
+            val nextTs = if (idx + 1 < pending.size) pending[idx + 1].startMs else item.startMs + 5_000L
+            val resolvedEnd = item.explicitEndMs?.coerceAtLeast(item.startMs) ?: nextTs.coerceAtLeast(item.startMs)
+            merged.add(
+                LyricLine(
+                    startMs = item.startMs,
+                    endMs = resolvedEnd,
+                    text = item.text,
+                    translation = item.translation,
+                    transliteration = item.transliteration,
+                    words = item.words
+                )
+            )
         }
         return merged
     }

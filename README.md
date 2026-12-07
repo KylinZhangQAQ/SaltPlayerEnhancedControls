@@ -54,9 +54,9 @@
 - **宿主**：Salt Player for Windows `1.20.0` 及以上版本（支持 Microsoft Store 与 Steam 渠道）
 
 ### 安装步骤
-1. 获取构建产物 `dist/spw-enhanced-playback-1.0.0.spmod`（或自行本地构建）。
+1. 前往 [GitHub Releases](https://github.com/KylinZhangQAQ/SaltPlayerEnhancedControls/releases) 页面下载最新版本的 `.spmod` 安装包（或自行本地构建）。
 2. 打开 **Salt Player for Windows**，进入 **设置 → 创意工坊 → 模组管理**。
-3. 点击 **本地导入**，选择 `spw-enhanced-playback-1.0.0.spmod` 并启用。
+3. 点击 **本地导入**，选择下载的 `.spmod` 插件包并启用。
 4. 按提示授予以下权限：
    - **读取曲库信息（`library-read`）**：用于播放进度记忆的歌曲识别与元数据读取（只读，不修改音频文件）。
    - **类变换（`class-transform`）**：用于底栏歌曲名称滚动与迷你歌词模式（若不授予，播放进度记忆仍可独立运行）。
@@ -92,7 +92,7 @@
 gradle clean test build --no-daemon
 ```
 
-构建完成后，最终插件包位于 `dist/spw-enhanced-playback-1.0.0.spmod`。
+构建完成后，最终插件包位于 `build/libs/spw-enhanced-playback-<版本号>.spmod`。
 
 ---
 

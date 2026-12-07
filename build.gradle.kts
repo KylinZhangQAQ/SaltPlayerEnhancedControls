@@ -10,7 +10,7 @@ plugins {
 }
 
 group = "com.antigravity.spw.enhanced"
-version = "1.0.0"
+version = "1.0.1"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -90,16 +90,8 @@ val pluginTask = tasks.named<Zip>("plugin") {
     exclude("**/kotlin-stdlib-*.jar", "**/annotations-*.jar")
 }
 
-val copySpmodToDist = tasks.register<Copy>("copySpmodToDist") {
-    group = "distribution"
-    description = "复制最终 .spmod 文件到项目根目录 dist/ 文件夹"
-    dependsOn(pluginTask)
-    from(pluginTask.flatMap { it.archiveFile })
-    into(layout.projectDirectory.dir("dist"))
-}
-
 tasks.named("build") {
-    dependsOn(copySpmodToDist)
+    dependsOn(pluginTask)
 }
 
 tasks.test {
