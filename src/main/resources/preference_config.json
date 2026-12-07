@@ -1,0 +1,204 @@
+{
+  "configs": [
+    {
+      "title": "播放进度记忆",
+      "config": "config.json",
+      "preferences": [
+        {
+          "key": "playback_memory.enabled",
+          "type": "switch",
+          "title": "启用播放进度记忆",
+          "summary": "关闭播放器时记住当前位置，下次启动自动续播",
+          "default_value": true
+        },
+        {
+          "key": "playback_memory.auto_save",
+          "type": "switch",
+          "title": "自动保存播放进度",
+          "summary": "播放期间按间隔自动持久化进度（切歌、暂停与关闭时始终保存）",
+          "default_value": true
+        },
+        {
+          "key": "playback_memory.save_interval_seconds",
+          "type": "list",
+          "title": "保存间隔（秒）",
+          "summary": "定时写入磁盘的整数间隔，避免频繁 IO",
+          "entries": ["2 秒", "3 秒", "5 秒", "10 秒", "15 秒", "30 秒"],
+          "entry_values": ["2", "3", "5", "10", "15", "30"],
+          "default_value": "5"
+        },
+        {
+          "key": "playback_memory.restore_on_startup",
+          "type": "switch",
+          "title": "恢复上次播放位置",
+          "summary": "启动时识别到上次曲目一致则自动跳转至上次进度",
+          "default_value": true
+        },
+        {
+          "key": "playback_memory.min_restore_position_seconds",
+          "type": "list",
+          "title": "最小恢复位置（秒）",
+          "summary": "进度小于该时长时不恢复，直接从头播放",
+          "entries": ["0 秒（始终恢复）", "3 秒", "5 秒", "10 秒", "15 秒", "30 秒"],
+          "entry_values": ["0", "3", "5", "10", "15", "30"],
+          "default_value": "3"
+        },
+        {
+          "key": "playback_memory.restart_after_finished",
+          "type": "switch",
+          "title": "播放完成后从头开始",
+          "summary": "歌曲已结束或剩余不足 5 秒时，下次从头播放",
+          "default_value": true
+        }
+      ]
+    },
+    {
+      "title": "歌曲名称自动滚动",
+      "config": "config.json",
+      "preferences": [
+        {
+          "key": "scrolling_title.enabled",
+          "type": "switch",
+          "title": "启用自动滚动",
+          "summary": "保持原版字体排版，仅在底栏曲名超出宽度时平滑横向滚动",
+          "default_value": true
+        },
+        {
+          "key": "scrolling_title.speed_dp_per_sec",
+          "type": "list",
+          "title": "滚动速度（dp/秒）",
+          "summary": "曲名横向滚动速度（整数值）",
+          "entries": ["15（很慢）", "24（较慢）", "30（适中）", "40（较快）", "55（快）", "70（很快）"],
+          "entry_values": ["15", "24", "30", "40", "55", "70"],
+          "default_value": "30"
+        },
+        {
+          "key": "scrolling_title.start_pause_ms",
+          "type": "list",
+          "title": "开头停顿时间（毫秒）",
+          "summary": "回到开头后保持静止的时间",
+          "entries": ["500 ms", "800 ms", "1000 ms", "1200 ms", "1500 ms", "2000 ms", "3000 ms"],
+          "entry_values": ["500", "800", "1000", "1200", "1500", "2000", "3000"],
+          "default_value": "1200"
+        },
+        {
+          "key": "scrolling_title.end_pause_ms",
+          "type": "list",
+          "title": "末尾停顿时间（毫秒）",
+          "summary": "滚至末尾后保持静止的时间",
+          "entries": ["500 ms", "800 ms", "1000 ms", "1200 ms", "1500 ms", "2000 ms", "3000 ms"],
+          "entry_values": ["500", "800", "1000", "1200", "1500", "2000", "3000"],
+          "default_value": "1200"
+        },
+        {
+          "key": "scrolling_title.only_when_overflow",
+          "type": "switch",
+          "title": "仅超出显示区域时滚动",
+          "summary": "曲名可完整显示时保持静止",
+          "default_value": true
+        }
+      ]
+    },
+    {
+      "title": "迷你歌词模式",
+      "config": "config.json",
+      "preferences": [
+        {
+          "key": "mini_lyrics.enabled",
+          "type": "switch",
+          "title": "启用迷你歌词",
+          "summary": "底栏展示实时滚动歌词，非悬停时隐藏控制按钮（兼容 SPW-Lyrics）",
+          "default_value": true
+        },
+        {
+          "key": "mini_lyrics.show_translation",
+          "type": "switch",
+          "title": "显示翻译",
+          "summary": "当歌词包含翻译时在第二行显示翻译",
+          "default_value": true
+        },
+        {
+          "key": "mini_lyrics.show_transliteration",
+          "type": "switch",
+          "title": "显示音译",
+          "summary": "当歌词包含罗马音或音译时同步展示",
+          "default_value": false
+        },
+        {
+          "key": "mini_lyrics.scroll_speed_dp_per_sec",
+          "type": "list",
+          "title": "歌词滚动速度（dp/秒）",
+          "summary": "长歌词横向滚动速度（整数值）",
+          "entries": ["18（很慢）", "26（较慢）", "34（适中）", "45（较快）", "60（快）", "75（很快）"],
+          "entry_values": ["18", "26", "34", "45", "60", "75"],
+          "default_value": "34"
+        },
+        {
+          "key": "mini_lyrics.start_pause_ms",
+          "type": "list",
+          "title": "歌词开头停顿时间（毫秒）",
+          "summary": "新歌词出现或回到开头后的停顿时间",
+          "entries": ["400 ms", "600 ms", "800 ms", "1000 ms", "1500 ms", "2000 ms", "3000 ms"],
+          "entry_values": ["400", "600", "800", "1000", "1500", "2000", "3000"],
+          "default_value": "1000"
+        },
+        {
+          "key": "mini_lyrics.end_pause_ms",
+          "type": "list",
+          "title": "歌词末尾停顿时间（毫秒）",
+          "summary": "歌词滚至末尾后的停顿时间",
+          "entries": ["400 ms", "600 ms", "800 ms", "1000 ms", "1500 ms", "2000 ms", "3000 ms"],
+          "entry_values": ["400", "600", "800", "1000", "1500", "2000", "3000"],
+          "default_value": "1000"
+        },
+        {
+          "key": "mini_lyrics.restore_on_hover",
+          "type": "switch",
+          "title": "鼠标悬停恢复原始底栏",
+          "summary": "鼠标移入底栏平滑恢复原歌曲信息与播放控制按钮",
+          "default_value": true
+        },
+        {
+          "key": "mini_lyrics.fallback_mode",
+          "type": "list",
+          "title": "无歌词时显示方式",
+          "summary": "歌词未加载或纯音乐时的底栏显示策略",
+          "entries": [
+            "显示歌曲名称与歌手",
+            "显示“歌曲名称 - 歌手”单行"
+          ],
+          "entry_values": [
+            "song_and_artist",
+            "combined_line"
+          ],
+          "default_value": "song_and_artist"
+        }
+      ]
+    },
+    {
+      "title": "日志与诊断",
+      "config": "config.json",
+      "preferences": [
+        {
+          "key": "logging.level",
+          "type": "list",
+          "title": "日志级别",
+          "summary": "日志保存于插件数据目录 logs/enhanced-playback.log（自动轮转）",
+          "entries": [
+            "DEBUG（详细调试）",
+            "INFO（常规运行）",
+            "WARN（仅警告与错误）",
+            "ERROR（仅错误）"
+          ],
+          "entry_values": [
+            "DEBUG",
+            "INFO",
+            "WARN",
+            "ERROR"
+          ],
+          "default_value": "INFO"
+        }
+      ]
+    }
+  ]
+}

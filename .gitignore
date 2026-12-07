@@ -1,0 +1,21 @@
+# Gradle & Kotlin build caches
+.gradle/
+.kotlin/
+build/
+gradlecache/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Local logs, backups, and developer worklogs containing local paths
+logs/
+log.md
+ANTIGRAVITY_LOG.md
+ANITIGRAVITY_LOG.md
+
+# IDE & OS metadata
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak

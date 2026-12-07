@@ -1,0 +1,642 @@
+@file:OptIn(UnstableSpwWorkshopApi::class)
+
+package com.antigravity.spw.enhanced.ui
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.currentComposer
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.antigravity.spw.enhanced.compat.HostMiniPlayerScanner
+import com.antigravity.spw.enhanced.compat.MiniPlayerTargets
+import com.antigravity.spw.enhanced.config.ConfigStore
+import com.antigravity.spw.enhanced.config.LyricsFallbackMode
+import com.antigravity.spw.enhanced.logger.LogLevel
+import com.antigravity.spw.enhanced.logger.PluginLogger
+import com.antigravity.spw.enhanced.lyrics.MiniLyricsCoordinator
+import com.antigravity.spw.enhanced.playback.PlaybackStateHub
+import com.moriafly.salt.ui.SaltTheme
+import com.moriafly.salt.ui.Text
+import com.xuncorp.spw.workshop.api.PluginPermission
+import com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi
+import com.xuncorp.spw.workshop.api.WorkshopApi
+import com.xuncorp.spw.workshop.api.hook.HookHandle
+import com.xuncorp.spw.workshop.api.hook.MethodHook
+import com.xuncorp.spw.workshop.api.hook.MethodHookParam
+import com.xuncorp.spw.workshop.api.hook.UiHookCall
+import kotlinx.coroutines.flow.MutableStateFlow
+import java.lang.reflect.Method
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+private enum class MiniBarMode {
+    MINI_LYRICS,
+    TITLE
+}
+
+private data class MiniBarDisplayModel(
+    val mode: MiniBarMode,
+    val transitionKey: String,
+    val primaryText: String,
+    val secondaryText: String,
+    val scrollResetKey: String,
+    val scrollEnabled: Boolean,
+    val scrollPaused: Boolean,
+    val speedDpPerSec: Float,
+    val startPauseMs: Long,
+    val endPauseMs: Long,
+    val onlyWhenOverflow: Boolean
+)
+
+/**
+ * 底部播放栏 UI Hook 管理器：
+ * - 统一管理「歌曲名称自动滚动」与「迷你歌词模式」，使用单一文本区域，杜绝重复绘制与文字残留
+ * - 严格还原 SPW 原生底栏曲名排版（SaltTheme.textStyles.main.fontSize * 1.1f + FontWeight.Bold + 2.dp 间距）
+ * - 封面缩略图完全保留在宿主外层，不做任何替换或尺寸变更
+ * - 全底栏悬停 120ms 防抖监听，配合柔和淡入淡出过渡（歌词 250ms/200ms，按钮 200ms/150ms）
+ * - 功能关闭或插件停用时立即注销全部 Hook 恢复原生底栏
+ */
+class MiniPlayerHookManager(
+    private val configStore: ConfigStore,
+    private val playbackHub: PlaybackStateHub,
+    private val lyricsCoordinator: MiniLyricsCoordinator,
+    private val logger: PluginLogger
+) : AutoCloseable {
+
+    private val lock = Any()
+    private val active = AtomicBoolean(false)
+    private val handles = mutableListOf<HookHandle>()
+    private val isBarHovered = MutableStateFlow(false)
+    private val controlsFullyHidden = MutableStateFlow(false)
+
+    private var targets: MiniPlayerTargets? = null
+    private var originalControlMethod: Method? = null
+    private var originalMenuWrapperMethod: Method? = null
+    private var hoverExitTask: ScheduledFuture<*>? = null
+    @Volatile
+    private var lastCollapsedBarState: Boolean? = null
+
+    private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "spw-enhanced-ui-hooks").apply { isDaemon = true }
+    }
+
+    fun start() {
+        active.set(true)
+        worker.execute { syncHooks() }
+    }
+
+    fun onConfigChanged() {
+        if (!active.get()) return
+        worker.execute { syncHooks() }
+    }
+
+    private fun syncHooks() = synchronized(lock) {
+        if (!active.get()) return@synchronized
+        val cfg = configStore.config.value
+        val needUiHooks = cfg.scrollingTitle.enabled || cfg.miniLyrics.enabled
+
+        if (!needUiHooks) {
+            if (handles.isNotEmpty()) {
+                logger.info(TAG, "滚动标题与迷你歌词均已关闭，注销底栏 UI Hook 恢复原生界面。")
+                uninstallHooksLocked()
+            }
+            return@synchronized
+        }
+
+        val hasPermission = runCatching {
+            WorkshopApi.manager.isPermissionGranted(PluginPermission.CLASS_TRANSFORM)
+        }.getOrDefault(false)
+        if (!hasPermission) {
+            logger.warn(TAG, "缺少 CLASS_TRANSFORM 权限，跳过底栏 UI Hook 注册。")
+            return@synchronized
+        }
+
+        if (handles.isNotEmpty()) return@synchronized
+
+        val resolved = targets ?: discoverTargetsLocked()
+        if (resolved == null) {
+            logger.warn(TAG, "未能识别当前宿主版本的底栏组件结构，已安全降级为原生底栏。")
+            return@synchronized
+        }
+
+        installHooksLocked(resolved)
+    }
+
+    private fun discoverTargetsLocked(): MiniPlayerTargets? {
+        return try {
+            val archive = HostMiniPlayerScanner.resolveHostArchivePath()
+            if (archive == null) {
+                logger.warn(TAG, "无法定位宿主程序包路径，跳过底栏字节码扫描。")
+                return null
+            }
+            val found = HostMiniPlayerScanner.scanArchive(archive)
+            if (found != null) {
+                targets = found
+                logger.info(
+                    TAG,
+                    "宿主底栏结构扫描成功: hoverHook=${found.hoverStateClass != null}, " +
+                        "menuWrapper=${found.menuWrapperClass != null}"
+                )
+            }
+            found
+        } catch (t: Throwable) {
+            logger.error(TAG, "扫描宿主底栏结构时发生异常", t)
+            null
+        }
+    }
+
+    private fun installHooksLocked(t: MiniPlayerTargets) {
+        try {
+            val hostCl = Thread.currentThread().contextClassLoader
+            originalControlMethod = Class.forName(t.controlClass, false, hostCl).declaredMethods.firstOrNull { m ->
+                m.name == t.controlMethod && m.parameterCount == 4
+            }?.apply { isAccessible = true }
+
+            if (t.menuWrapperClass != null && t.menuWrapperMethod != null) {
+                originalMenuWrapperMethod = Class.forName(t.menuWrapperClass, false, hostCl).declaredMethods.firstOrNull { m ->
+                    m.name == t.menuWrapperMethod && m.parameterCount == 5
+                }?.apply { isAccessible = true }
+            }
+
+            // 1. 全底栏悬停状态只读观察 Hook
+            if (t.hoverStateClass != null && t.hoverSetterMethod != null) {
+                handles += WorkshopApi.hookRegistrar.hookMethod(
+                    className = t.hoverStateClass,
+                    methodName = t.hoverSetterMethod,
+                    parameterTypes = listOf("boolean"),
+                    callback = object : MethodHook(HOOK_PRIORITY) {
+                        override fun after(call: MethodHookParam) {
+                            val hovered = call.args.firstOrNull() as? Boolean ?: return
+                            onHostHoverChanged(hovered)
+                        }
+                    }
+                )
+            }
+
+            // 2. 在 MiniPlayerCoverItem 内唯一（1 call）的 AnimatedVisibility（封面占位）之后插入占满剩余宽度的 Box：
+            //    外层固定 Box(Modifier.fillMaxWidth().clipToBounds()) 始终吃满 Row 剩余宽度，
+            //    使紧随其后的宿主原生文字 Column 约束宽度恒为 0px，彻底杜绝文字重叠与残影，同时 100% 保留封面与交互。
+            handles += WorkshopApi.hookRegistrar.afterComposable(
+                className = "androidx.compose.animation.AnimatedVisibilityKt",
+                methodName = "AnimatedVisibility",
+                inClass = t.coverItemClass,
+                parameterTypes = listOf(
+                    "androidx.compose.foundation.layout.RowScope",
+                    "boolean",
+                    "androidx.compose.ui.Modifier",
+                    "androidx.compose.animation.EnterTransition",
+                    "androidx.compose.animation.ExitTransition",
+                    "java.lang.String",
+                    "kotlin.jvm.functions.Function3"
+                ),
+                priority = HOOK_PRIORITY
+            ) { call ->
+                val isCollapsedBar = call.getArgument(1, Boolean::class.java) ?: true
+                val prevCollapsed = lastCollapsedBarState
+                if (prevCollapsed != null && prevCollapsed != isCollapsedBar) {
+                    // 从播放大屏返回底栏或进入大屏时立即复位悬停态，防止缺失 PointerEventType.Exit 导致迷你歌词卡在曲名模式
+                    resetHoverState(if (isCollapsedBar) "return_to_mini_bar" else "enter_fullscreen")
+                }
+                lastCollapsedBarState = isCollapsedBar
+                if (isCollapsedBar) {
+                    EnhancedMiniPlayerTextArea()
+                }
+            }
+
+            // 3. 播放控制按钮区域（柔和淡入淡出：淡入 200ms / 淡出 150ms）
+            if (originalControlMethod != null) {
+                handles += WorkshopApi.hookRegistrar.replaceComposable(
+                    className = t.controlClass,
+                    methodName = t.controlMethod,
+                    inClass = t.miniPlayerClass,
+                    parameterTypes = listOf("androidx.compose.ui.Modifier"),
+                    priority = HOOK_PRIORITY
+                ) { call ->
+                    EnhancedMiniPlayerControlsSlot(call)
+                }
+            }
+
+            // 4. 右侧菜单按钮区域（迷你歌词非悬停时柔和淡出释放整栏宽度，悬停时平滑恢复）
+            if (t.menuWrapperClass != null && t.menuWrapperMethod != null && originalMenuWrapperMethod != null) {
+                handles += WorkshopApi.hookRegistrar.replaceComposable(
+                    className = t.menuWrapperClass,
+                    methodName = t.menuWrapperMethod,
+                    inClass = t.miniPlayerClass,
+                    parameterTypes = listOf("kotlin.jvm.functions.Function0", "androidx.compose.ui.Modifier"),
+                    priority = HOOK_PRIORITY
+                ) { call ->
+                    EnhancedMiniPlayerMenuSlot(call)
+                }
+            }
+
+            logger.info(TAG, "底栏 UI Hook 注册成功，共安装 ${handles.size} 个 Hook。")
+        } catch (failure: Throwable) {
+            logger.error(TAG, "底栏 UI Hook 注册失败，正在回滚已安装 Hook。", failure)
+            uninstallHooksLocked()
+        }
+    }
+
+    private fun resetHoverState(reason: String) {
+        synchronized(lock) {
+            hoverExitTask?.cancel(false)
+            hoverExitTask = null
+            if (isBarHovered.value) {
+                isBarHovered.value = false
+                logger.logSampled("hover_reset", 1000L, LogLevel.DEBUG, TAG, "页面切换复位底栏悬停状态 (reason=$reason)")
+            }
+        }
+    }
+
+    private fun onHostHoverChanged(hovered: Boolean) {
+        synchronized(lock) {
+            hoverExitTask?.cancel(false)
+            hoverExitTask = null
+            if (hovered) {
+                if (!isBarHovered.value) {
+                    isBarHovered.value = true
+                    logger.logSampled("hover", 1500L, LogLevel.DEBUG, TAG, "鼠标移入底部播放栏：恢复原始底栏显示")
+                }
+            } else {
+                hoverExitTask = worker.schedule({
+                    if (isBarHovered.value) {
+                        isBarHovered.value = false
+                        logger.logSampled("hover", 1500L, LogLevel.DEBUG, TAG, "鼠标移出底部播放栏：恢复迷你歌词模式")
+                    }
+                }, 120L, TimeUnit.MILLISECONDS)
+            }
+        }
+    }
+
+    @Composable
+    private fun EnhancedMiniPlayerTextArea() {
+        val cfg by configStore.config.collectAsState()
+        if (!cfg.scrollingTitle.enabled && !cfg.miniLyrics.enabled) return
+
+        val track by playbackHub.currentTrack.collectAsState()
+        val lyricsState by lyricsCoordinator.state.collectAsState()
+        val hovered by isBarHovered.collectAsState()
+        val controlsHidden by controlsFullyHidden.collectAsState()
+
+        // 保存真实父 Row 与原宿主同级 Column 的原始/已应用 Modifier，退出时自动恢复
+        val clippedParentRef = remember { arrayOfNulls<Any>(3) }
+        val hiddenSiblingRef = remember { arrayOfNulls<Any>(3) }
+        DisposableEffect(Unit) {
+            onDispose {
+                resetHoverState("text_area_dispose")
+                restoreNodeModifier(hiddenSiblingRef)
+                restoreNodeModifier(clippedParentRef)
+            }
+        }
+
+        val title = track.title
+        val artist = track.artist
+        if (title.isBlank() && artist.isBlank() && lyricsState.currentLine == null) return
+        val trackKey = track.stableKey.ifBlank { "$title|$artist" }
+
+        val miniLyricsActive = cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered)
+        // 两段式防闪动：仅在控制栏已完成淡出并释放整栏宽度后，才淡入完整迷你歌词；
+        // 避免在 150ms 窄栏期间先显示局部歌词、随后再突然跳宽成完整歌词。
+        val miniLyricsReady = miniLyricsActive && (controlsHidden || originalControlMethod == null)
+        val activeLine = lyricsState.currentLine
+        val fallbackSubtitle = when {
+            title.isNotBlank() && artist.isNotBlank() -> "$title - $artist"
+            title.isNotBlank() -> title
+            else -> artist
+        }
+        val (lyricPrimary, lyricSecondary) = if (miniLyricsReady && activeLine != null) {
+            MiniLyricsCoordinator.formatDisplayLines(activeLine, cfg.miniLyrics, fallbackSubtitle)
+        } else {
+            "" to ""
+        }
+
+        val model = if (miniLyricsReady && lyricPrimary.isNotBlank()) {
+            MiniBarDisplayModel(
+                mode = MiniBarMode.MINI_LYRICS,
+                // 仅在模式切换或歌词换行（lineIndex 变化）时触发淡入淡出，逐字推进绝不触发闪烁
+                transitionKey = "LYRICS:$trackKey:${lyricsState.lineIndex}",
+                primaryText = lyricPrimary,
+                secondaryText = lyricSecondary,
+                scrollResetKey = "LYRICS:$trackKey:${lyricsState.lineIndex}:$lyricPrimary",
+                scrollEnabled = true,
+                scrollPaused = hovered && cfg.miniLyrics.restoreOnHover,
+                speedDpPerSec = cfg.miniLyrics.scrollSpeedDpPerSec,
+                startPauseMs = cfg.miniLyrics.startPauseMs,
+                endPauseMs = cfg.miniLyrics.endPauseMs,
+                onlyWhenOverflow = true
+            )
+        } else {
+            val fallbackCombined = miniLyricsActive &&
+                cfg.miniLyrics.fallbackMode == LyricsFallbackMode.COMBINED_LINE &&
+                title.isNotBlank() && artist.isNotBlank()
+            val primary = if (fallbackCombined) "$title - $artist" else title
+            val secondary = if (fallbackCombined) "" else artist
+            MiniBarDisplayModel(
+                mode = MiniBarMode.TITLE,
+                transitionKey = "TITLE:$trackKey:$fallbackCombined",
+                primaryText = primary,
+                secondaryText = secondary,
+                scrollResetKey = "TITLE:$trackKey:$primary",
+                scrollEnabled = cfg.scrollingTitle.enabled,
+                scrollPaused = false,
+                speedDpPerSec = cfg.scrollingTitle.speedDpPerSec,
+                startPauseMs = cfg.scrollingTitle.startPauseMs,
+                endPauseMs = cfg.scrollingTitle.endPauseMs,
+                onlyWhenOverflow = cfg.scrollingTitle.onlyWhenOverflow
+            )
+        }
+
+        // 采样 DEBUG 追踪：明确记录原始元数据、最终绘制内容、滚动状态与父节点裁切状态
+        logger.logSampled(
+            sampleKey = "render:${model.transitionKey}",
+            minIntervalMs = 2000L,
+            level = LogLevel.DEBUG,
+            tag = TAG,
+            message = "底栏渲染追踪: mode=${model.mode}, trackKey=$trackKey, " +
+                "rawTitle='$title', rawArtist='$artist', " +
+                "primary='${model.primaryText}', secondary='${model.secondaryText}', " +
+                "scrollEnabled=${model.scrollEnabled}, scrollPaused=${model.scrollPaused}, " +
+                "siblingSuppressed=${hiddenSiblingRef[0] != null}, parentClipped=${clippedParentRef[0] != null}"
+        )
+
+        // 严格还原 SPW 原生 Collapse 排版参数（MiniPlayerCoverItem.kt:233）：
+        // 主标题 = SaltTheme.textStyles.main.fontSize * 1.1f + FontWeight.Bold + Spacer(2.dp)
+        // 副标题 = SaltTheme.textStyles.sub + SaltTheme.colors.subText
+        val mainStyle = SaltTheme.textStyles.main
+        val nativeTitleFontSize = mainStyle.fontSize * 1.1f
+        val subStyle = SaltTheme.textStyles.sub
+        val mainColor = SaltTheme.colors.text
+        val subColor = SaltTheme.colors.subText
+
+        // 关键：外层固定 Box(Modifier.fillMaxWidth().clipToBounds()) 确保在 Row 中始终占据 100% 剩余宽度，
+        // 避免 AnimatedContent 的固有尺寸测量收缩后露出宿主原生 Column 产生文字残影。
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clipToBounds()
+                .onGloballyPositioned { coords ->
+                    suppressOriginalSiblingColumn(
+                        coords = coords,
+                        clippedParentRef = clippedParentRef,
+                        hiddenSiblingRef = hiddenSiblingRef,
+                        logger = logger
+                    )
+                },
+            contentAlignment = Alignment.CenterStart
+        ) {
+            AnimatedContent(
+                targetState = model,
+                contentKey = { it.transitionKey },
+                transitionSpec = {
+                    // 显式关闭 SizeTransform（using(null)），严格只执行纯透明度淡入淡出，杜绝任何水平/垂直滑动
+                    (fadeIn(
+                        animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing)
+                    ) togetherWith fadeOut(
+                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
+                    )).using(null)
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { current ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    MarqueeText(
+                        text = current.primaryText,
+                        resetKey = current.scrollResetKey,
+                        enabled = current.scrollEnabled,
+                        paused = current.scrollPaused,
+                        speedDpPerSec = current.speedDpPerSec,
+                        startPauseMs = current.startPauseMs,
+                        endPauseMs = current.endPauseMs,
+                        onlyWhenOverflow = current.onlyWhenOverflow,
+                        color = mainColor,
+                        style = mainStyle,
+                        fontSize = nativeTitleFontSize,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (current.secondaryText.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = current.secondaryText,
+                            modifier = Modifier.fillMaxWidth(),
+                            color = subColor,
+                            style = subStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun EnhancedMiniPlayerControlsSlot(call: UiHookCall) {
+        val cfg by configStore.config.collectAsState()
+        val hovered by isBarHovered.collectAsState()
+        val visible = !(cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered))
+        val modifier = call.getArgument(0, Modifier::class.java) ?: Modifier
+        val method = originalControlMethod ?: return
+
+        val alpha by animateFloatAsState(
+            targetValue = if (visible) 1f else 0f,
+            animationSpec = tween(
+                durationMillis = if (visible) 200 else 150,
+                easing = FastOutSlowInEasing
+            )
+        )
+        val hiddenNow = !visible && alpha <= 0.01f
+        if (controlsFullyHidden.value != hiddenNow) {
+            controlsFullyHidden.value = hiddenNow
+        }
+        // 淡出完成后不再占位，使迷你歌词模式铺满整个底栏；淡入/显示时保留原生 Modifier 与居中位置
+        if (hiddenNow) return
+        val composer = currentComposer
+        runCatching { method.invoke(null, modifier.graphicsLayer { this.alpha = alpha }, composer, 0, 0) }
+            .onFailure { logger.logSampled("ctrl_err", 10_000L, LogLevel.ERROR, TAG, "恢复原生控制栏失败: ${it.message}") }
+    }
+
+    @Composable
+    private fun EnhancedMiniPlayerMenuSlot(call: UiHookCall) {
+        val cfg by configStore.config.collectAsState()
+        val hovered by isBarHovered.collectAsState()
+        val visible = !(cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered))
+        val onClick = call.getArgument(0) ?: return
+        val modifier = call.getArgument(1, Modifier::class.java) ?: Modifier
+        val method = originalMenuWrapperMethod ?: return
+
+        val alpha by animateFloatAsState(
+            targetValue = if (visible) 1f else 0f,
+            animationSpec = tween(
+                durationMillis = if (visible) 200 else 150,
+                easing = FastOutSlowInEasing
+            )
+        )
+        // 淡出完成后释放右侧 weight(1f) 占位，让迷你歌词铺满整栏；
+        // 显示或淡入期间直接透传原 modifier（含 RowScope.weight(1f)），保持原版三段比例不左移。
+        if (!visible && alpha <= 0.01f) return
+        val composer = currentComposer
+        runCatching { method.invoke(null, onClick, modifier.graphicsLayer { this.alpha = alpha }, composer, 0, 0) }
+            .onFailure { logger.logSampled("menu_err", 10_000L, LogLevel.ERROR, TAG, "恢复原生底栏菜单失败: ${it.message}") }
+    }
+
+    private fun uninstallHooksLocked() {
+        hoverExitTask?.cancel(false)
+        hoverExitTask = null
+        val snapshot = handles.asReversed().toList()
+        handles.clear()
+        for (handle in snapshot) {
+            runCatching { handle.close() }.onFailure {
+                logger.warn(TAG, "注销 Hook 时出现异常: ${it.message}")
+            }
+        }
+        isBarHovered.value = false
+        controlsFullyHidden.value = false
+    }
+
+    override fun close() {
+        active.set(false)
+        synchronized(lock) {
+            uninstallHooksLocked()
+        }
+        worker.shutdownNow()
+    }
+
+    companion object {
+        private const val TAG = "MiniPlayerUI"
+        private const val HOOK_PRIORITY = 60
+
+        private val nodeCoordinatorClass: Class<*>? by lazy {
+            runCatching {
+                Class.forName("androidx.compose.ui.node.NodeCoordinator", false, Modifier::class.java.classLoader)
+            }.getOrNull()
+        }
+
+        private val getLayoutNodeMethod: Method? by lazy {
+            runCatching { nodeCoordinatorClass?.getMethod("getLayoutNode") }.getOrNull()
+        }
+
+        private val layoutNodeClass: Class<*>? by lazy {
+            runCatching {
+                Class.forName("androidx.compose.ui.node.LayoutNode", false, Modifier::class.java.classLoader)
+            }.getOrNull()
+        }
+
+        private val getModifierMethod: Method? by lazy {
+            runCatching { layoutNodeClass?.getMethod("getModifier") }.getOrNull()
+        }
+
+        private val setModifierMethod: Method? by lazy {
+            runCatching { layoutNodeClass?.getMethod("setModifier", Modifier::class.java) }.getOrNull()
+        }
+
+        private val getChildrenMethod: Method? by lazy {
+            runCatching {
+                layoutNodeClass?.declaredMethods?.firstOrNull { m ->
+                    m.parameterCount == 0 &&
+                        List::class.java.isAssignableFrom(m.returnType) &&
+                        (m.name.startsWith("getChildren") || m.name.startsWith("getFoldedChildren"))
+                }?.apply { isAccessible = true }
+            }.getOrNull()
+        }
+
+        private fun resolveLayoutNode(coords: LayoutCoordinates?): Any? {
+            coords ?: return null
+            val coordClass = nodeCoordinatorClass ?: return null
+            if (!coordClass.isInstance(coords)) return null
+            return runCatching { getLayoutNodeMethod?.invoke(coords) }.getOrNull()
+        }
+
+        /**
+         * 通过已布局完成的真实 LayoutCoordinates 定位 MiniPlayerCoverItem 外层 Row 及其同级原生 Column：
+         * 1. 为真实父 Row 附加 clipToBounds()；
+         * 2. 将紧随本插件 Box 之后的同级原生 Column 置为 alpha = 0f，彻底杜绝其首字形（背/林、N/周）绘制残留。
+         */
+        private fun suppressOriginalSiblingColumn(
+            coords: LayoutCoordinates,
+            clippedParentRef: Array<Any?>,
+            hiddenSiblingRef: Array<Any?>,
+            logger: PluginLogger
+        ) {
+            val getter = getModifierMethod ?: return
+            val setter = setModifierMethod ?: return
+            val thisNode = resolveLayoutNode(coords) ?: return
+            val parentCoords = coords.parentLayoutCoordinates ?: return
+            val parentNode = resolveLayoutNode(parentCoords) ?: return
+
+            runCatching {
+                val parentMod = getter.invoke(parentNode) as? Modifier
+                if (parentMod != null && parentMod !== clippedParentRef[2]) {
+                    val clipped = parentMod.clipToBounds()
+                    clippedParentRef[0] = parentNode
+                    clippedParentRef[1] = parentMod
+                    clippedParentRef[2] = clipped
+                    setter.invoke(parentNode, clipped)
+                }
+
+                val children = getChildrenMethod?.invoke(parentNode) as? List<*> ?: return
+                val myIdx = children.indexOf(thisNode)
+                if (myIdx >= 0 && myIdx + 1 < children.size) {
+                    val sibling = children[myIdx + 1] ?: return
+                    val sibMod = getter.invoke(sibling) as? Modifier ?: return
+                    if (sibMod !== hiddenSiblingRef[2]) {
+                        val hidden = sibMod.graphicsLayer { alpha = 0f }
+                        hiddenSiblingRef[0] = sibling
+                        hiddenSiblingRef[1] = sibMod
+                        hiddenSiblingRef[2] = hidden
+                        setter.invoke(sibling, hidden)
+                        logger.logSampled(
+                            "sibling_suppressed",
+                            5000L,
+                            LogLevel.INFO,
+                            TAG,
+                            "已定位真实父 Row (size=${parentCoords.size}, myBoxSize=${coords.size}) " +
+                                "并隐藏同级原生 Column (index=${myIdx + 1}/${children.size})，消除重复文字绘制。"
+                        )
+                    }
+                }
+            }.onFailure {
+                logger.logSampled("sibling_err", 10_000L, LogLevel.WARN, TAG, "同级原生 Column 抑制失败: ${it.message}")
+            }
+        }
+
+        private fun restoreNodeModifier(ref: Array<Any?>) {
+            val node = ref[0] ?: return
+            val orig = ref[1] as? Modifier ?: return
+            val applied = ref[2] as? Modifier
+            val getter = getModifierMethod ?: return
+            val setter = setModifierMethod ?: return
+            runCatching {
+                val current = getter.invoke(node) as? Modifier
+                if (current === applied) {
+                    setter.invoke(node, orig)
+                }
+            }
+            ref[0] = null
+            ref[1] = null
+            ref[2] = null
+        }
+    }
+}
