@@ -1,6 +1,6 @@
 # SPW Enhanced Playback（Salt Player for Windows 综合增强插件）
 
-> **本项目由 AI 辅助制作，相关功能由 AI 参与开发和维护。**
+> 本项目由 AI 辅助生成与开发。
 
 **SPW Enhanced Playback** 是面向 **Salt Player for Windows (SPW)** 创意工坊（Workshop）的独立增强插件，基于官方 [spw-workshop-api](https://github.com/Moriafly/spw-workshop-api)（PF4J 规范）使用 Kotlin 与 Compose Desktop 构建。插件不修改播放器本体文件，也不修改任何原始音频文件。
 
