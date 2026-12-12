@@ -10,7 +10,7 @@ plugins {
 }
 
 group = "com.antigravity.spw.enhanced"
-version = "1.0.1"
+version = "1.0.2"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25

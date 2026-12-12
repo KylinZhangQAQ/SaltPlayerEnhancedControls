@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.currentComposer
 import androidx.compose.runtime.getValue
@@ -93,6 +94,7 @@ class MiniPlayerHookManager(
     private val handles = mutableListOf<HookHandle>()
     private val isBarHovered = MutableStateFlow(false)
     private val controlsFullyHidden = MutableStateFlow(false)
+    private val lyricsStillVisible = MutableStateFlow(false)
 
     private var targets: MiniPlayerTargets? = null
     private var originalControlMethod: Method? = null
@@ -305,8 +307,10 @@ class MiniPlayerHookManager(
         // 保存真实父 Row 与原宿主同级 Column 的原始/已应用 Modifier，退出时自动恢复
         val clippedParentRef = remember { arrayOfNulls<Any>(3) }
         val hiddenSiblingRef = remember { arrayOfNulls<Any>(3) }
+        val lastLyricsModelRef = remember { arrayOfNulls<MiniBarDisplayModel>(1) }
         DisposableEffect(Unit) {
             onDispose {
+                lyricsStillVisible.value = false
                 resetHoverState("text_area_dispose")
                 restoreNodeModifier(hiddenSiblingRef)
                 restoreNodeModifier(clippedParentRef)
@@ -315,29 +319,33 @@ class MiniPlayerHookManager(
 
         val title = track.title
         val artist = track.artist
-        if (title.isBlank() && artist.isBlank() && lyricsState.currentLine == null) return
+        if (title.isBlank() && artist.isBlank() && lyricsState.currentLine == null) {
+            SideEffect {
+                if (lyricsStillVisible.value) lyricsStillVisible.value = false
+            }
+            return
+        }
         val trackKey = track.stableKey.ifBlank { "$title|$artist" }
 
-        val miniLyricsActive = cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered)
-        // 两段式防闪动：仅在控制栏已完成淡出并释放整栏宽度后，才淡入完整迷你歌词；
-        // 避免在 150ms 窄栏期间先显示局部歌词、随后再突然跳宽成完整歌词。
-        val miniLyricsReady = miniLyricsActive && (controlsHidden || originalControlMethod == null)
+        val wantMiniLyrics = cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered)
+        val controlsReadyForLyrics = controlsHidden || originalControlMethod == null
         val activeLine = lyricsState.currentLine
         val fallbackSubtitle = when {
             title.isNotBlank() && artist.isNotBlank() -> "$title - $artist"
             title.isNotBlank() -> title
             else -> artist
         }
-        val (lyricPrimary, lyricSecondary) = if (miniLyricsReady && activeLine != null) {
+        val (lyricPrimary, lyricSecondary) = if (activeLine != null) {
             MiniLyricsCoordinator.formatDisplayLines(activeLine, cfg.miniLyrics, fallbackSubtitle)
         } else {
             "" to ""
         }
+        val hasRenderableLyrics = lyricPrimary.isNotBlank()
 
-        val model = if (miniLyricsReady && lyricPrimary.isNotBlank()) {
+        val liveLyricsModel = if (hasRenderableLyrics) {
             MiniBarDisplayModel(
                 mode = MiniBarMode.MINI_LYRICS,
-                // 仅在模式切换或歌词换行（lineIndex 变化）时触发淡入淡出，逐字推进绝不触发闪烁
+                // 仅在歌词换行（lineIndex 变化）时触发淡入淡出，逐字推进绝不触发闪烁
                 transitionKey = "LYRICS:$trackKey:${lyricsState.lineIndex}",
                 primaryText = lyricPrimary,
                 secondaryText = lyricSecondary,
@@ -350,37 +358,75 @@ class MiniPlayerHookManager(
                 onlyWhenOverflow = true
             )
         } else {
-            val fallbackCombined = miniLyricsActive &&
-                cfg.miniLyrics.fallbackMode == LyricsFallbackMode.COMBINED_LINE &&
-                title.isNotBlank() && artist.isNotBlank()
-            val primary = if (fallbackCombined) "$title - $artist" else title
-            val secondary = if (fallbackCombined) "" else artist
-            MiniBarDisplayModel(
-                mode = MiniBarMode.TITLE,
-                transitionKey = "TITLE:$trackKey:$fallbackCombined",
-                primaryText = primary,
-                secondaryText = secondary,
-                scrollResetKey = "TITLE:$trackKey:$primary",
-                scrollEnabled = cfg.scrollingTitle.enabled,
-                scrollPaused = false,
-                speedDpPerSec = cfg.scrollingTitle.speedDpPerSec,
-                startPauseMs = cfg.scrollingTitle.startPauseMs,
-                endPauseMs = cfg.scrollingTitle.endPauseMs,
-                onlyWhenOverflow = cfg.scrollingTitle.onlyWhenOverflow
-            )
+            null
         }
 
-        // 采样 DEBUG 追踪：明确记录原始元数据、最终绘制内容、滚动状态与父节点裁切状态
+        // 双向两段式切换时序：
+        // - 鼠标移入（歌词 -> 标题）：先在全宽状态下将歌词纯透明淡出（150ms），待 lyricsAlpha <= 0.01f 后
+        //   置 lyricsStillVisible = false，再让控制栏与菜单栏重新进入 Row 布局并与歌曲标题同步淡入（200ms），
+        //   彻底杜绝歌词被提前裁切到歌曲标题窄宽度的问题。
+        // - 鼠标移出（标题 -> 歌词）：先让标题与控制栏在原三段布局中同步淡出（150ms），待 controlsHidden = true
+        //   且控制栏退出布局释放全宽后，再在全宽容器内淡入完整歌词（220ms）。
+        val shouldShowLyrics = wantMiniLyrics && controlsReadyForLyrics && liveLyricsModel != null
+        if (shouldShowLyrics) {
+            lastLyricsModelRef[0] = liveLyricsModel
+        }
+        val lyricsAlpha by animateFloatAsState(
+            targetValue = if (shouldShowLyrics) 1f else 0f,
+            animationSpec = tween(
+                durationMillis = if (shouldShowLyrics) 220 else 150,
+                easing = FastOutSlowInEasing
+            )
+        )
+        val activeLyricsModel = if (shouldShowLyrics) liveLyricsModel else (lastLyricsModelRef[0] ?: liveLyricsModel)
+        val isLyricsLayerActive = shouldShowLyrics || (lyricsAlpha > 0.01f && activeLyricsModel != null)
+        if (!isLyricsLayerActive && !shouldShowLyrics) {
+            lastLyricsModelRef[0] = null
+        }
+        SideEffect {
+            if (lyricsStillVisible.value != isLyricsLayerActive) {
+                lyricsStillVisible.value = isLyricsLayerActive
+            }
+        }
+
+        val titleFadingOutForLyrics = wantMiniLyrics && !controlsReadyForLyrics && hasRenderableLyrics
+        val shouldShowTitle = !isLyricsLayerActive && !titleFadingOutForLyrics
+        val titleAlpha by animateFloatAsState(
+            targetValue = if (shouldShowTitle) 1f else 0f,
+            animationSpec = tween(
+                durationMillis = if (shouldShowTitle) 200 else 150,
+                easing = FastOutSlowInEasing
+            )
+        )
+
+        val fallbackCombined = wantMiniLyrics &&
+            cfg.miniLyrics.fallbackMode == LyricsFallbackMode.COMBINED_LINE &&
+            title.isNotBlank() && artist.isNotBlank()
+        val titleModel = MiniBarDisplayModel(
+            mode = MiniBarMode.TITLE,
+            transitionKey = "TITLE:$trackKey:$fallbackCombined",
+            primaryText = if (fallbackCombined) "$title - $artist" else title,
+            secondaryText = if (fallbackCombined) "" else artist,
+            scrollResetKey = "TITLE:$trackKey:${if (fallbackCombined) "$title - $artist" else title}",
+            scrollEnabled = cfg.scrollingTitle.enabled,
+            scrollPaused = false,
+            speedDpPerSec = cfg.scrollingTitle.speedDpPerSec,
+            startPauseMs = cfg.scrollingTitle.startPauseMs,
+            endPauseMs = cfg.scrollingTitle.endPauseMs,
+            onlyWhenOverflow = cfg.scrollingTitle.onlyWhenOverflow
+        )
+
+        // 采样 DEBUG 追踪：记录双向两段式切换状态与文本内容
+        val activeMode = if (isLyricsLayerActive && activeLyricsModel != null) MiniBarMode.MINI_LYRICS else MiniBarMode.TITLE
+        val logModel = if (activeMode == MiniBarMode.MINI_LYRICS && activeLyricsModel != null) activeLyricsModel else titleModel
         logger.logSampled(
-            sampleKey = "render:${model.transitionKey}",
+            sampleKey = "render:${logModel.transitionKey}:$activeMode",
             minIntervalMs = 2000L,
             level = LogLevel.DEBUG,
             tag = TAG,
-            message = "底栏渲染追踪: mode=${model.mode}, trackKey=$trackKey, " +
-                "rawTitle='$title', rawArtist='$artist', " +
-                "primary='${model.primaryText}', secondary='${model.secondaryText}', " +
-                "scrollEnabled=${model.scrollEnabled}, scrollPaused=${model.scrollPaused}, " +
-                "siblingSuppressed=${hiddenSiblingRef[0] != null}, parentClipped=${clippedParentRef[0] != null}"
+            message = "底栏渲染追踪: mode=$activeMode, hovered=$hovered, " +
+                "lyricsActive=$isLyricsLayerActive, controlsHidden=$controlsHidden, " +
+                "primary='${logModel.primaryText}', secondary='${logModel.secondaryText}'"
         )
 
         // 严格还原 SPW 原生 Collapse 排版参数（MiniPlayerCoverItem.kt:233）：
@@ -408,45 +454,89 @@ class MiniPlayerHookManager(
                 },
             contentAlignment = Alignment.CenterStart
         ) {
-            AnimatedContent(
-                targetState = model,
-                contentKey = { it.transitionKey },
-                transitionSpec = {
-                    // 显式关闭 SizeTransform（using(null)），严格只执行纯透明度淡入淡出，杜绝任何水平/垂直滑动
-                    (fadeIn(
-                        animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing)
-                    ) togetherWith fadeOut(
-                        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
-                    )).using(null)
-                },
-                modifier = Modifier.fillMaxWidth()
-            ) { current ->
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    MarqueeText(
-                        text = current.primaryText,
-                        resetKey = current.scrollResetKey,
-                        enabled = current.scrollEnabled,
-                        paused = current.scrollPaused,
-                        speedDpPerSec = current.speedDpPerSec,
-                        startPauseMs = current.startPauseMs,
-                        endPauseMs = current.endPauseMs,
-                        onlyWhenOverflow = current.onlyWhenOverflow,
-                        color = mainColor,
-                        style = mainStyle,
-                        fontSize = nativeTitleFontSize,
-                        fontWeight = FontWeight.Bold
+            // 关键：歌词分支与标题分支彼此独立挂载，绝不共享同一个 AnimatedContent 跨越模式切换，
+            // 确保阶段 1 完全淡出后阶段 2 直接卸载旧分支，杜绝旧歌词残留到窄标题槽位中继续淡出。
+            if (isLyricsLayerActive && activeLyricsModel != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer { alpha = lyricsAlpha }
+                ) {
+                    MiniBarTextContent(
+                        model = activeLyricsModel,
+                        mainColor = mainColor,
+                        subColor = subColor,
+                        mainStyle = mainStyle,
+                        subStyle = subStyle,
+                        nativeTitleFontSize = nativeTitleFontSize
                     )
-                    if (current.secondaryText.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = current.secondaryText,
-                            modifier = Modifier.fillMaxWidth(),
-                            color = subColor,
-                            style = subStyle,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer { alpha = titleAlpha }
+                ) {
+                    MiniBarTextContent(
+                        model = titleModel,
+                        mainColor = mainColor,
+                        subColor = subColor,
+                        mainStyle = mainStyle,
+                        subStyle = subStyle,
+                        nativeTitleFontSize = nativeTitleFontSize
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun MiniBarTextContent(
+        model: MiniBarDisplayModel,
+        mainColor: androidx.compose.ui.graphics.Color,
+        subColor: androidx.compose.ui.graphics.Color,
+        mainStyle: androidx.compose.ui.text.TextStyle,
+        subStyle: androidx.compose.ui.text.TextStyle,
+        nativeTitleFontSize: androidx.compose.ui.unit.TextUnit
+    ) {
+        AnimatedContent(
+            targetState = model,
+            contentKey = { it.transitionKey },
+            transitionSpec = {
+                // 仅用于同模式内的换句/切歌纯透明度交叉淡入淡出，显式关闭 SizeTransform（using(null)）
+                (fadeIn(
+                    animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing)
+                ) togetherWith fadeOut(
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
+                )).using(null)
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { current ->
+            Column(modifier = Modifier.fillMaxWidth()) {
+                MarqueeText(
+                    text = current.primaryText,
+                    resetKey = current.scrollResetKey,
+                    enabled = current.scrollEnabled,
+                    paused = current.scrollPaused,
+                    speedDpPerSec = current.speedDpPerSec,
+                    startPauseMs = current.startPauseMs,
+                    endPauseMs = current.endPauseMs,
+                    onlyWhenOverflow = current.onlyWhenOverflow,
+                    color = mainColor,
+                    style = mainStyle,
+                    fontSize = nativeTitleFontSize,
+                    fontWeight = FontWeight.Bold
+                )
+                if (current.secondaryText.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = current.secondaryText,
+                        modifier = Modifier.fillMaxWidth(),
+                        color = subColor,
+                        style = subStyle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -456,7 +546,10 @@ class MiniPlayerHookManager(
     private fun EnhancedMiniPlayerControlsSlot(call: UiHookCall) {
         val cfg by configStore.config.collectAsState()
         val hovered by isBarHovered.collectAsState()
-        val visible = !(cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered))
+        val lyricsVisible by lyricsStillVisible.collectAsState()
+        val wantMiniLyrics = cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered)
+        // 仅在不需要迷你歌词且歌词已完全淡出后，控制栏才重新进入 Row 布局，避免挤压仍在淡出的全宽歌词
+        val visible = !wantMiniLyrics && !lyricsVisible
         val modifier = call.getArgument(0, Modifier::class.java) ?: Modifier
         val method = originalControlMethod ?: return
 
@@ -468,8 +561,10 @@ class MiniPlayerHookManager(
             )
         )
         val hiddenNow = !visible && alpha <= 0.01f
-        if (controlsFullyHidden.value != hiddenNow) {
-            controlsFullyHidden.value = hiddenNow
+        SideEffect {
+            if (controlsFullyHidden.value != hiddenNow) {
+                controlsFullyHidden.value = hiddenNow
+            }
         }
         // 淡出完成后不再占位，使迷你歌词模式铺满整个底栏；淡入/显示时保留原生 Modifier 与居中位置
         if (hiddenNow) return
@@ -482,7 +577,9 @@ class MiniPlayerHookManager(
     private fun EnhancedMiniPlayerMenuSlot(call: UiHookCall) {
         val cfg by configStore.config.collectAsState()
         val hovered by isBarHovered.collectAsState()
-        val visible = !(cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered))
+        val lyricsVisible by lyricsStillVisible.collectAsState()
+        val wantMiniLyrics = cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered)
+        val visible = !wantMiniLyrics && !lyricsVisible
         val onClick = call.getArgument(0) ?: return
         val modifier = call.getArgument(1, Modifier::class.java) ?: Modifier
         val method = originalMenuWrapperMethod ?: return
@@ -514,6 +611,7 @@ class MiniPlayerHookManager(
         }
         isBarHovered.value = false
         controlsFullyHidden.value = false
+        lyricsStillVisible.value = false
     }
 
     override fun close() {

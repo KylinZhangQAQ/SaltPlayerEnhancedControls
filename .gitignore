@@ -6,11 +6,14 @@ dist/
 gradlecache/
 !gradle/wrapper/gradle-wrapper.jar
 
-# Local logs, backups, and developer worklogs containing local paths
+# Local logs, backups, env configs, and developer worklogs containing local paths
 logs/
 log.md
 ANTIGRAVITY_LOG.md
 ANITIGRAVITY_LOG.md
+.env
+*.env
+local.properties
 
 # IDE & OS metadata
 .idea/

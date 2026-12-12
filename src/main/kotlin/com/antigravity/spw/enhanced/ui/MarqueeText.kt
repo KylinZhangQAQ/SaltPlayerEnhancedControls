@@ -78,8 +78,9 @@ fun MarqueeText(
         onlyWhenOverflow,
         scrollState.maxValue
     ) {
-        scrollState.scrollTo(0)
+        // 悬停淡出等暂停场景原地冻结滚动位置，不瞬间弹回开头；切歌/换句由上方 LaunchedEffect(resetKey, text) 归零
         if (paused) return@LaunchedEffect
+        scrollState.scrollTo(0)
 
         val maxScroll = scrollState.maxValue
         if (onlyWhenOverflow && maxScroll <= 0) return@LaunchedEffect
