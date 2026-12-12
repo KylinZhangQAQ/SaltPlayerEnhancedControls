@@ -34,8 +34,11 @@ import com.antigravity.spw.enhanced.compat.HostMiniPlayerScanner
 import com.antigravity.spw.enhanced.compat.MiniPlayerTargets
 import com.antigravity.spw.enhanced.config.ConfigStore
 import com.antigravity.spw.enhanced.config.LyricsFallbackMode
+import com.antigravity.spw.enhanced.config.MiniLyricsConfig
 import com.antigravity.spw.enhanced.logger.LogLevel
 import com.antigravity.spw.enhanced.logger.PluginLogger
+import com.antigravity.spw.enhanced.lyrics.LyricLine
+import com.antigravity.spw.enhanced.lyrics.LyricsParser
 import com.antigravity.spw.enhanced.lyrics.MiniLyricsCoordinator
 import com.antigravity.spw.enhanced.playback.PlaybackStateHub
 import com.moriafly.salt.ui.SaltTheme
@@ -67,12 +70,27 @@ private data class MiniBarDisplayModel(
     val secondaryText: String,
     val scrollResetKey: String,
     val scrollEnabled: Boolean,
+    val secondaryScrollEnabled: Boolean = false,
+    val secondaryScrollResetKey: String = "",
     val scrollPaused: Boolean,
     val speedDpPerSec: Float,
     val startPauseMs: Long,
     val endPauseMs: Long,
     val onlyWhenOverflow: Boolean
 )
+
+/**
+ * 仅当迷你歌词存在原文且第二行展示真实翻译或音译时，才为第二行启用独立跑马灯；
+ * 翻译缺失时的回退副标题、纯翻译歌词的副标题以及标题模式下的歌手名均保持普通省略号显示。
+ */
+internal fun shouldScrollSecondaryLyric(line: LyricLine?, cfg: MiniLyricsConfig): Boolean {
+    line ?: return false
+    val original = line.text.trim().takeUnless { LyricsParser.isEmptyPlaceholder(it) }.orEmpty()
+    if (original.isEmpty()) return false
+    val hasTranslation = cfg.showTranslation && !LyricsParser.sanitizeSecondaryText(line.translation).isNullOrEmpty()
+    val hasTransliteration = cfg.showTransliteration && !LyricsParser.sanitizeSecondaryText(line.transliteration).isNullOrEmpty()
+    return hasTranslation || hasTransliteration
+}
 
 /**
  * 底部播放栏 UI Hook 管理器：
@@ -308,6 +326,9 @@ class MiniPlayerHookManager(
         val clippedParentRef = remember { arrayOfNulls<Any>(3) }
         val hiddenSiblingRef = remember { arrayOfNulls<Any>(3) }
         val lastLyricsModelRef = remember { arrayOfNulls<MiniBarDisplayModel>(1) }
+        // 将原文与翻译两行的滚动进度提升至稳定父组件，防止悬停超过 150ms 歌词分支卸载后滚动进度丢失
+        val primaryLyricProgress = remember { MarqueeProgressMemory() }
+        val secondaryLyricProgress = remember { MarqueeProgressMemory() }
         DisposableEffect(Unit) {
             onDispose {
                 lyricsStillVisible.value = false
@@ -343,14 +364,18 @@ class MiniPlayerHookManager(
         val hasRenderableLyrics = lyricPrimary.isNotBlank()
 
         val liveLyricsModel = if (hasRenderableLyrics) {
+            val secondaryScroll = shouldScrollSecondaryLyric(activeLine, cfg.miniLyrics)
+            val effectiveLyricTrackKey = lyricsState.trackKey.ifBlank { trackKey }
             MiniBarDisplayModel(
                 mode = MiniBarMode.MINI_LYRICS,
                 // 仅在歌词换行（lineIndex 变化）时触发淡入淡出，逐字推进绝不触发闪烁
-                transitionKey = "LYRICS:$trackKey:${lyricsState.lineIndex}",
+                transitionKey = "LYRICS:$effectiveLyricTrackKey:${lyricsState.lineIndex}",
                 primaryText = lyricPrimary,
                 secondaryText = lyricSecondary,
-                scrollResetKey = "LYRICS:$trackKey:${lyricsState.lineIndex}:$lyricPrimary",
+                scrollResetKey = "LYRICS:$effectiveLyricTrackKey:${lyricsState.lineIndex}:$lyricPrimary",
                 scrollEnabled = true,
+                secondaryScrollEnabled = secondaryScroll,
+                secondaryScrollResetKey = "LYRICS_SUB:$effectiveLyricTrackKey:${lyricsState.lineIndex}:$lyricSecondary",
                 scrollPaused = hovered && cfg.miniLyrics.restoreOnHover,
                 speedDpPerSec = cfg.miniLyrics.scrollSpeedDpPerSec,
                 startPauseMs = cfg.miniLyrics.startPauseMs,
@@ -468,7 +493,10 @@ class MiniPlayerHookManager(
                         subColor = subColor,
                         mainStyle = mainStyle,
                         subStyle = subStyle,
-                        nativeTitleFontSize = nativeTitleFontSize
+                        nativeTitleFontSize = nativeTitleFontSize,
+                        primaryProgressMemory = primaryLyricProgress,
+                        secondaryProgressMemory = secondaryLyricProgress,
+                        onMarqueeDebugLog = { msg -> logger.debug(TAG, msg) }
                     )
                 }
             } else {
@@ -497,7 +525,10 @@ class MiniPlayerHookManager(
         subColor: androidx.compose.ui.graphics.Color,
         mainStyle: androidx.compose.ui.text.TextStyle,
         subStyle: androidx.compose.ui.text.TextStyle,
-        nativeTitleFontSize: androidx.compose.ui.unit.TextUnit
+        nativeTitleFontSize: androidx.compose.ui.unit.TextUnit,
+        primaryProgressMemory: MarqueeProgressMemory? = null,
+        secondaryProgressMemory: MarqueeProgressMemory? = null,
+        onMarqueeDebugLog: ((String) -> Unit)? = null
     ) {
         AnimatedContent(
             targetState = model,
@@ -525,18 +556,41 @@ class MiniPlayerHookManager(
                     color = mainColor,
                     style = mainStyle,
                     fontSize = nativeTitleFontSize,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    progressMemory = primaryProgressMemory,
+                    debugTag = if (primaryProgressMemory != null) "PRIMARY" else null,
+                    onDebugLog = onMarqueeDebugLog
                 )
                 if (current.secondaryText.isNotBlank()) {
                     Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = current.secondaryText,
-                        modifier = Modifier.fillMaxWidth(),
-                        color = subColor,
-                        style = subStyle,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    if (current.secondaryScrollEnabled) {
+                        // 第二行翻译/音译拥有独立的 MarqueeText 实例与独立 ScrollState，
+                        // 与第一行原文分别测量、独立滚动、独立重置，并共享相同的速度/停顿与暂停态。
+                        MarqueeText(
+                            text = current.secondaryText,
+                            resetKey = current.secondaryScrollResetKey,
+                            enabled = true,
+                            paused = current.scrollPaused,
+                            speedDpPerSec = current.speedDpPerSec,
+                            startPauseMs = current.startPauseMs,
+                            endPauseMs = current.endPauseMs,
+                            onlyWhenOverflow = current.onlyWhenOverflow,
+                            color = subColor,
+                            style = subStyle,
+                            progressMemory = secondaryProgressMemory,
+                            debugTag = if (secondaryProgressMemory != null) "SECONDARY" else null,
+                            onDebugLog = onMarqueeDebugLog
+                        )
+                    } else {
+                        Text(
+                            text = current.secondaryText,
+                            modifier = Modifier.fillMaxWidth(),
+                            color = subColor,
+                            style = subStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
