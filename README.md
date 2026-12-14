@@ -76,11 +76,11 @@
 运行配置、播放进度记录与日志均保存在 Salt Player 官方分配的插件数据目录下（无硬编码路径）：
 
 - **Microsoft Store（MSIX）版**：
-  `%LOCALAPPDATA%\Packages\Sakawish.SaltPlayerforWindows_q65q631pyh094\LocalCache\Roaming\Salt Player for Windows\workshop\data\com.antigravity.spw.enhancedplayback\`
+  `%LOCALAPPDATA%\Packages\Sakawish.SaltPlayerforWindows_q65q631pyh094\LocalCache\Roaming\Salt Player for Windows\workshop\data\com.spw.enhancedplayback\`
 - **Steam 版**：
-  `%APPDATA%\Salt Player for Windows\workshop\data\com.antigravity.spw.enhancedplayback\`
+  `%APPDATA%\Salt Player for Windows\workshop\data\com.spw.enhancedplayback\`
 
-目录内包含 `config.json`、`playback_memory.json` 及 `logs/enhanced-playback.log`（2MB 自动轮转，路径已哈希脱敏）。
+目录内包含 `config.json`、`playback_memory.json` 及 `logs/enhanced-playback.log`（2MB 自动轮转，路径已哈希脱敏）。从早期版本升级时会自动迁移旧数据目录并清理旧目录。
 
 ---
 

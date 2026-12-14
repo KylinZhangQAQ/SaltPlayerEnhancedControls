@@ -9,8 +9,8 @@ plugins {
     id("com.xuncorp.spw.workshop") version "0.1.0-dev25"
 }
 
-group = "com.antigravity.spw.enhanced"
-version = "1.0.3"
+group = "com.spw.enhancedplayback"
+version = "1.0.4"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -71,8 +71,8 @@ configurations.testRuntimeClasspath {
 }
 
 spmod {
-    PluginClass = "com.antigravity.spw.enhanced.EnhancedPlaybackPlugin"
-    PluginId = "com.antigravity.spw.enhancedplayback"
+    PluginClass = "com.spw.enhancedplayback.EnhancedPlaybackPlugin"
+    PluginId = "com.spw.enhancedplayback"
     PluginName = "SPW Enhanced Playback"
     PluginProvider = "KylinZhangQAQ"
     PluginVersion = project.version.toString()
