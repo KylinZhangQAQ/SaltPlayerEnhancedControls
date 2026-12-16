@@ -4,12 +4,15 @@ import com.spw.enhancedplayback.config.MiniLyricsConfig
 import com.spw.enhancedplayback.lyrics.LyricLine
 import com.spw.enhancedplayback.lyrics.MiniLyricsCoordinator
 import com.spw.enhancedplayback.ui.MarqueeProgressMemory
+import com.spw.enhancedplayback.ui.MenuPopupTracker
 import com.spw.enhancedplayback.ui.computeMarqueeDurationMs
 import com.spw.enhancedplayback.ui.computeResumeSegment
 import com.spw.enhancedplayback.ui.shouldScrollSecondaryLyric
+import com.spw.enhancedplayback.ui.shouldWantMiniLyrics
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class MarqueeScrollLogicTest {
@@ -194,5 +197,58 @@ class MarqueeScrollLogicTest {
         val startPlan = computeResumeSegment(startOff, maxScroll = 250, scrollingForward = startFwd, speedPxPerSec = 50f)
         assertFalse(startPlan.needsMidwayResume)
         assertFalse(startPlan.atEnd)
+    }
+
+    @Test
+    fun `menu popup tracker pins bottom bar while menu is open and ignores unrelated popups`() {
+        val tracker = MenuPopupTracker()
+        val moreMenuPopup = Any()
+        val audioOutputPopup = Any()
+        val unrelatedPagePopup = Any()
+
+        // 1) 在 MiniPlayerMenu 组合期间登记两个底栏弹窗（初始均关闭）
+        assertFalse(tracker.registerAndEvaluate(moreMenuPopup, isExpanded = false))
+        assertFalse(tracker.registerAndEvaluate(audioOutputPopup, isExpanded = false))
+
+        // 2) 其他页面的无关弹窗变化应被忽略（返回 null）
+        assertNull(tracker.onPopupStateChanged(unrelatedPagePopup, expanded = true))
+
+        // 3) 点击三个点打开菜单：即便此时底栏失去 hover，wantMiniLyrics 也必须保持 false（不卸载菜单、不闪烁）
+        assertEquals(true, tracker.onPopupStateChanged(moreMenuPopup, expanded = true))
+        assertFalse(
+            shouldWantMiniLyrics(
+                miniLyricsEnabled = true,
+                restoreOnHover = true,
+                hovered = false,
+                menuPopupOpen = true
+            )
+        )
+
+        // 4) 连续开关 10 次无状态残留
+        repeat(10) {
+            assertEquals(false, tracker.onPopupStateChanged(moreMenuPopup, expanded = false))
+            assertTrue(
+                shouldWantMiniLyrics(
+                    miniLyricsEnabled = true,
+                    restoreOnHover = true,
+                    hovered = false,
+                    menuPopupOpen = false
+                )
+            )
+            assertEquals(true, tracker.onPopupStateChanged(moreMenuPopup, expanded = true))
+            assertFalse(
+                shouldWantMiniLyrics(
+                    miniLyricsEnabled = true,
+                    restoreOnHover = true,
+                    hovered = false,
+                    menuPopupOpen = true
+                )
+            )
+        }
+
+        // 5) 两个弹窗同时存在时，只有全部关闭才释放底栏锁定
+        assertEquals(true, tracker.onPopupStateChanged(audioOutputPopup, expanded = true))
+        assertEquals(true, tracker.onPopupStateChanged(moreMenuPopup, expanded = false))
+        assertEquals(false, tracker.onPopupStateChanged(audioOutputPopup, expanded = false))
     }
 }

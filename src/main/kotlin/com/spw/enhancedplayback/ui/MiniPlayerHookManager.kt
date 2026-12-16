@@ -79,6 +79,38 @@ private data class MiniBarDisplayModel(
     val onlyWhenOverflow: Boolean
 )
 
+internal fun shouldWantMiniLyrics(
+    miniLyricsEnabled: Boolean,
+    restoreOnHover: Boolean,
+    hovered: Boolean,
+    menuPopupOpen: Boolean
+): Boolean = miniLyricsEnabled && !menuPopupOpen && !(restoreOnHover && hovered)
+
+/**
+ * 仅追踪在 MiniPlayerMenu 组合期间读取过的 PopupState（WeakHashMap 自动防内存泄漏）：
+ * 当底栏三个点菜单或底栏弹窗展开时锁定底栏稳定显示，防止 Popup 接管指针焦点触发
+ * 「悬停丢失 -> 卸载菜单 -> 悬停恢复 -> 重新弹出」的无限闪烁闭环。
+ */
+internal class MenuPopupTracker {
+    private val lock = Any()
+    private val tracked = java.util.WeakHashMap<Any, Boolean>()
+
+    fun registerAndEvaluate(popup: Any, isExpanded: Boolean): Boolean = synchronized(lock) {
+        tracked[popup] = isExpanded
+        tracked.values.any { it }
+    }
+
+    fun onPopupStateChanged(popup: Any, expanded: Boolean): Boolean? = synchronized(lock) {
+        if (!tracked.containsKey(popup)) return null
+        tracked[popup] = expanded
+        tracked.values.any { it }
+    }
+
+    fun clear() = synchronized(lock) {
+        tracked.clear()
+    }
+}
+
 /**
  * 仅当迷你歌词存在原文且第二行展示真实翻译或音译时，才为第二行启用独立跑马灯；
  * 翻译缺失时的回退副标题、纯翻译歌词的副标题以及标题模式下的歌手名均保持普通省略号显示。
@@ -111,8 +143,10 @@ class MiniPlayerHookManager(
     private val active = AtomicBoolean(false)
     private val handles = mutableListOf<HookHandle>()
     private val isBarHovered = MutableStateFlow(false)
+    private val isMenuPopupOpen = MutableStateFlow(false)
     private val controlsFullyHidden = MutableStateFlow(false)
     private val lyricsStillVisible = MutableStateFlow(false)
+    private val menuPopupTracker = MenuPopupTracker()
 
     private var targets: MiniPlayerTargets? = null
     private var originalControlMethod: Method? = null
@@ -261,7 +295,7 @@ class MiniPlayerHookManager(
                 }
             }
 
-            // 4. 右侧菜单按钮区域（迷你歌词非悬停时柔和淡出释放整栏宽度，悬停时平滑恢复）
+            // 4. 右侧菜单按钮区域（迷你歌词非悬停时柔和淡出释放整栏宽度，悬停或菜单展开时稳定保持）
             if (t.menuWrapperClass != null && t.menuWrapperMethod != null && originalMenuWrapperMethod != null) {
                 handles += WorkshopApi.hookRegistrar.replaceComposable(
                     className = t.menuWrapperClass,
@@ -272,6 +306,47 @@ class MiniPlayerHookManager(
                 ) { call ->
                     EnhancedMiniPlayerMenuSlot(call)
                 }
+
+                // 5. 只读观察 Salt UI PopupState：仅记录 MiniPlayerMenu 组合期间关联的 PopupState，
+                //    在三个点菜单等底栏弹窗展开期间锁定底栏不淡出/不卸载，彻底消除菜单与底栏同步闪烁。
+                handles += WorkshopApi.hookRegistrar.hookMethod(
+                    className = POPUP_STATE_CLASS,
+                    methodName = "getExpend",
+                    parameterTypes = emptyList(),
+                    callback = object : MethodHook(HOOK_PRIORITY) {
+                        override fun after(call: MethodHookParam) {
+                            if (IN_MINI_PLAYER_MENU_COMPOSITION.get() != true) return
+                            val popup = call.thisObject ?: return
+                            val expanded = call.result as? Boolean ?: return
+                            val anyOpen = menuPopupTracker.registerAndEvaluate(popup, expanded)
+                            if (isMenuPopupOpen.value != anyOpen) {
+                                isMenuPopupOpen.value = anyOpen
+                            }
+                        }
+                    }
+                )
+                handles += WorkshopApi.hookRegistrar.hookMethod(
+                    className = POPUP_STATE_CLASS,
+                    methodName = "setExpend",
+                    parameterTypes = listOf("boolean"),
+                    callback = object : MethodHook(HOOK_PRIORITY) {
+                        override fun after(call: MethodHookParam) {
+                            val popup = call.thisObject ?: return
+                            val expanded = call.args.firstOrNull() as? Boolean ?: return
+                            val anyOpen = menuPopupTracker.onPopupStateChanged(popup, expanded) ?: return
+                            if (isMenuPopupOpen.value != anyOpen) {
+                                isMenuPopupOpen.value = anyOpen
+                                logger.logSampled(
+                                    "menu_popup",
+                                    500L,
+                                    LogLevel.DEBUG,
+                                    TAG,
+                                    "底栏菜单弹窗状态变更: open=$anyOpen"
+                                )
+                            }
+                        }
+                    }
+                )
             }
 
             logger.info(TAG, "底栏 UI Hook 注册成功，共安装 ${handles.size} 个 Hook。")
@@ -320,6 +395,7 @@ class MiniPlayerHookManager(
         val track by playbackHub.currentTrack.collectAsState()
         val lyricsState by lyricsCoordinator.state.collectAsState()
         val hovered by isBarHovered.collectAsState()
+        val menuPopupOpen by isMenuPopupOpen.collectAsState()
         val controlsHidden by controlsFullyHidden.collectAsState()
 
         // 保存真实父 Row 与原宿主同级 Column 的原始/已应用 Modifier，退出时自动恢复
@@ -348,7 +424,12 @@ class MiniPlayerHookManager(
         }
         val trackKey = track.stableKey.ifBlank { "$title|$artist" }
 
-        val wantMiniLyrics = cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered)
+        val wantMiniLyrics = shouldWantMiniLyrics(
+            miniLyricsEnabled = cfg.miniLyrics.enabled,
+            restoreOnHover = cfg.miniLyrics.restoreOnHover,
+            hovered = hovered,
+            menuPopupOpen = menuPopupOpen
+        )
         val controlsReadyForLyrics = controlsHidden || originalControlMethod == null
         val activeLine = lyricsState.currentLine
         val fallbackSubtitle = when {
@@ -600,8 +681,14 @@ class MiniPlayerHookManager(
     private fun EnhancedMiniPlayerControlsSlot(call: UiHookCall) {
         val cfg by configStore.config.collectAsState()
         val hovered by isBarHovered.collectAsState()
+        val menuPopupOpen by isMenuPopupOpen.collectAsState()
         val lyricsVisible by lyricsStillVisible.collectAsState()
-        val wantMiniLyrics = cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered)
+        val wantMiniLyrics = shouldWantMiniLyrics(
+            miniLyricsEnabled = cfg.miniLyrics.enabled,
+            restoreOnHover = cfg.miniLyrics.restoreOnHover,
+            hovered = hovered,
+            menuPopupOpen = menuPopupOpen
+        )
         // 仅在不需要迷你歌词且歌词已完全淡出后，控制栏才重新进入 Row 布局，避免挤压仍在淡出的全宽歌词
         val visible = !wantMiniLyrics && !lyricsVisible
         val modifier = call.getArgument(0, Modifier::class.java) ?: Modifier
@@ -631,8 +718,14 @@ class MiniPlayerHookManager(
     private fun EnhancedMiniPlayerMenuSlot(call: UiHookCall) {
         val cfg by configStore.config.collectAsState()
         val hovered by isBarHovered.collectAsState()
+        val menuPopupOpen by isMenuPopupOpen.collectAsState()
         val lyricsVisible by lyricsStillVisible.collectAsState()
-        val wantMiniLyrics = cfg.miniLyrics.enabled && !(cfg.miniLyrics.restoreOnHover && hovered)
+        val wantMiniLyrics = shouldWantMiniLyrics(
+            miniLyricsEnabled = cfg.miniLyrics.enabled,
+            restoreOnHover = cfg.miniLyrics.restoreOnHover,
+            hovered = hovered,
+            menuPopupOpen = menuPopupOpen
+        )
         val visible = !wantMiniLyrics && !lyricsVisible
         val onClick = call.getArgument(0) ?: return
         val modifier = call.getArgument(1, Modifier::class.java) ?: Modifier
@@ -649,8 +742,14 @@ class MiniPlayerHookManager(
         // 显示或淡入期间直接透传原 modifier（含 RowScope.weight(1f)），保持原版三段比例不左移。
         if (!visible && alpha <= 0.01f) return
         val composer = currentComposer
-        runCatching { method.invoke(null, onClick, modifier.graphicsLayer { this.alpha = alpha }, composer, 0, 0) }
-            .onFailure { logger.logSampled("menu_err", 10_000L, LogLevel.ERROR, TAG, "恢复原生底栏菜单失败: ${it.message}") }
+        val prevInMenu = IN_MINI_PLAYER_MENU_COMPOSITION.get()
+        IN_MINI_PLAYER_MENU_COMPOSITION.set(true)
+        try {
+            runCatching { method.invoke(null, onClick, modifier.graphicsLayer { this.alpha = alpha }, composer, 0, 0) }
+                .onFailure { logger.logSampled("menu_err", 10_000L, LogLevel.ERROR, TAG, "恢复原生底栏菜单失败: ${it.message}") }
+        } finally {
+            IN_MINI_PLAYER_MENU_COMPOSITION.set(prevInMenu)
+        }
     }
 
     private fun uninstallHooksLocked() {
@@ -663,7 +762,9 @@ class MiniPlayerHookManager(
                 logger.warn(TAG, "注销 Hook 时出现异常: ${it.message}")
             }
         }
+        menuPopupTracker.clear()
         isBarHovered.value = false
+        isMenuPopupOpen.value = false
         controlsFullyHidden.value = false
         lyricsStillVisible.value = false
     }
@@ -679,6 +780,8 @@ class MiniPlayerHookManager(
     companion object {
         private const val TAG = "MiniPlayerUI"
         private const val HOOK_PRIORITY = 60
+        private const val POPUP_STATE_CLASS = "com.moriafly.salt.ui.popup.PopupState"
+        private val IN_MINI_PLAYER_MENU_COMPOSITION = ThreadLocal.withInitial { false }
 
         private val nodeCoordinatorClass: Class<*>? by lazy {
             runCatching {
