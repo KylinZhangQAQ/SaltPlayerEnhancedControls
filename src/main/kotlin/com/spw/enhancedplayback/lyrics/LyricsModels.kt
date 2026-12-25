@@ -27,5 +27,6 @@ data class ActiveLyricsState(
     val sourceLabel: String = "",
     val currentLine: LyricLine? = null,
     val lineIndex: Int = -1,
-    val hasTimeline: Boolean = false
+    val hasTimeline: Boolean = false,
+    val offsetMs: Long = 0L
 )

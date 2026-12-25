@@ -33,6 +33,8 @@ class MiniLyricsCoordinator(
     private var lastJmxSessionId: String = ""
     private var lastJmxTrackRevision: Long = -1L
     private var lastJmxRevision: Long = -1L
+    private var blockedJmxSessionId: String = ""
+    private var blockedJmxTrackRevision: Long = -1L
     private var cachedJmxLines: List<LyricLine> = emptyList()
     private var cachedJmxOffsetMs: Long = 0L
     private var cachedJmxSourceLabel: String = ""
@@ -62,7 +64,15 @@ class MiniLyricsCoordinator(
         val track = playbackHub.currentTrack.value
         val trackKey = track.stableKey
         if (trackKey != lastTrackKey) {
-            // 切歌：立即清除上一首歌词状态，避免短暂显示旧歌词
+            // 切歌：立即清除上一首歌词状态，并封锁旧曲尚未刷新的 JMX trackRevision，防止旧歌词回流
+            val wasRealSwitch = lastTrackKey.isNotEmpty() && trackKey.isNotEmpty()
+            if (wasRealSwitch && lastJmxTrackRevision > 0L) {
+                blockedJmxSessionId = lastJmxSessionId
+                blockedJmxTrackRevision = lastJmxTrackRevision
+            } else if (!wasRealSwitch) {
+                blockedJmxSessionId = ""
+                blockedJmxTrackRevision = -1L
+            }
             lastTrackKey = trackKey
             cachedJmxLines = emptyList()
             cachedHostLines = emptyList()
@@ -77,9 +87,31 @@ class MiniLyricsCoordinator(
 
         val posMs = playbackHub.estimatedPositionMs()
 
-        // 1. 优先读取 SPW-Lyrics JMX v1 快照
+        // 1. 优先读取 SPW-Lyrics JMX v1 快照（按曲目身份与 revision 过滤切歌窗口期的旧曲迟到快照）
         val jmx = jmxReader()
         if (jmx != null) {
+            val isBlockedOldRevision = blockedJmxTrackRevision > 0L &&
+                jmx.sessionId == blockedJmxSessionId &&
+                jmx.trackRevision == blockedJmxTrackRevision
+            val isMismatchedTrack = isJmxSnapshotMismatched(jmx, track)
+
+            if (isBlockedOldRevision || isMismatchedTrack) {
+                publishState(
+                    trackKey = trackKey,
+                    sourceKind = LyricsSourceKind.NONE,
+                    sourceLabel = "",
+                    line = null,
+                    lineIndex = -1,
+                    hasTimeline = false
+                )
+                return@synchronized
+            }
+
+            if (blockedJmxTrackRevision > 0L) {
+                blockedJmxSessionId = ""
+                blockedJmxTrackRevision = -1L
+            }
+
             val jmxChanged = jmx.sessionId != lastJmxSessionId ||
                 jmx.trackRevision != lastJmxTrackRevision ||
                 jmx.revision != lastJmxRevision
@@ -114,7 +146,8 @@ class MiniLyricsCoordinator(
                         sourceLabel = cachedJmxSourceLabel,
                         line = line,
                         lineIndex = idx,
-                        hasTimeline = true
+                        hasTimeline = true,
+                        offsetMs = cachedJmxOffsetMs
                     )
                     return@synchronized
                 }
@@ -207,7 +240,8 @@ class MiniLyricsCoordinator(
         sourceLabel: String,
         line: LyricLine?,
         lineIndex: Int,
-        hasTimeline: Boolean
+        hasTimeline: Boolean,
+        offsetMs: Long = 0L
     ) {
         val prev = _state.value
         val next = ActiveLyricsState(
@@ -216,7 +250,8 @@ class MiniLyricsCoordinator(
             sourceLabel = sourceLabel,
             currentLine = line,
             lineIndex = lineIndex,
-            hasTimeline = hasTimeline
+            hasTimeline = hasTimeline,
+            offsetMs = offsetMs
         )
         if (prev != next) {
             _state.value = next
@@ -275,5 +310,20 @@ class MiniLyricsCoordinator(
 
         fun formatDisplayLyric(line: LyricLine, cfg: MiniLyricsConfig): String =
             formatDisplayLines(line, cfg, "").first
+
+        internal fun isJmxSnapshotMismatched(
+            jmx: SpwLyricsJmxClient.Snapshot,
+            track: com.spw.enhancedplayback.playback.TrackInfo
+        ): Boolean {
+            if (jmx.trackId.isNotBlank() && track.id.isNotBlank() && jmx.trackId != track.id) {
+                return true
+            }
+            if (jmx.path.isNotBlank() && track.path.isNotBlank() &&
+                !jmx.path.trim().equals(track.path.trim(), ignoreCase = true)
+            ) {
+                return true
+            }
+            return false
+        }
     }
 }

@@ -12,6 +12,42 @@ enum class LyricsFallbackMode(val value: String) {
     }
 }
 
+enum class BottomInfoDisplayMode(val value: String, val displayName: String) {
+    TITLE_ONLY("title_only", "仅歌名"),
+    TITLE_ARTIST("title_artist", "歌名 - 歌手"),
+    ARTIST_TITLE("artist_title", "歌手 - 歌名"),
+    NONE("none", "不显示");
+
+    companion object {
+        fun parse(raw: String?): BottomInfoDisplayMode {
+            val normalized = raw?.trim().orEmpty()
+            return entries.firstOrNull {
+                it.value.equals(normalized, ignoreCase = true) ||
+                    it.name.equals(normalized, ignoreCase = true)
+            } ?: TITLE_ARTIST
+        }
+    }
+}
+
+enum class LyricAnimationType(val value: String, val displayName: String) {
+    NONE("none", "无动画"),
+    FADE("fade", "淡入淡出"),
+    VERTICAL_SCROLL("vertical_scroll", "垂直滚动"),
+    SLIDE("slide", "平滑滑动"),
+    SCALE_FADE("scale_fade", "缩放淡入"),
+    TYPEWRITER("typewriter", "逐字显示");
+
+    companion object {
+        fun parse(raw: String?): LyricAnimationType {
+            val normalized = raw?.trim().orEmpty()
+            return entries.firstOrNull {
+                it.value.equals(normalized, ignoreCase = true) ||
+                    it.name.equals(normalized, ignoreCase = true)
+            } ?: FADE
+        }
+    }
+}
+
 data class PlaybackMemoryConfig(
     val enabled: Boolean = true,
     val autoSave: Boolean = true,
@@ -33,6 +69,10 @@ data class MiniLyricsConfig(
     val enabled: Boolean = true,
     val showTranslation: Boolean = true,
     val showTransliteration: Boolean = false,
+    val wordByWordHighlight: Boolean = true,
+    val bottomInfoMode: BottomInfoDisplayMode = BottomInfoDisplayMode.TITLE_ARTIST,
+    val animationType: LyricAnimationType = LyricAnimationType.FADE,
+    val animationDurationMs: Int = 260,
     val scrollSpeedDpPerSec: Float = 34f,
     val startPauseMs: Long = 1000L,
     val endPauseMs: Long = 1000L,

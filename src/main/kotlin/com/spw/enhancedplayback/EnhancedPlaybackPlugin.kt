@@ -118,7 +118,11 @@ class EnhancedPlaybackPlugin(
                     "Config",
                     "配置已更新: memory=${updated.playbackMemory.enabled}, " +
                         "scroll=${updated.scrollingTitle.enabled}, " +
-                        "miniLyrics=${updated.miniLyrics.enabled}, logLevel=${updated.logLevel}"
+                        "miniLyrics=${updated.miniLyrics.enabled}, " +
+                        "karaoke=${updated.miniLyrics.wordByWordHighlight}, " +
+                        "bottomInfo=${updated.miniLyrics.bottomInfoMode.value}, " +
+                        "anim=${updated.miniLyrics.animationType.value}/${updated.miniLyrics.animationDurationMs}ms, " +
+                        "logLevel=${updated.logLevel}"
                 )
                 hookManager.onConfigChanged()
             }

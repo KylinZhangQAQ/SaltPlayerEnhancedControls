@@ -197,7 +197,7 @@ object LyricsParser {
             if (body.isEmpty()) continue
 
             for (ts in leadingStarts) {
-                val (plainText, words) = parseEnhancedWords(body, ts)
+                val (plainText, words) = parseEnhancedWords(body, ts, explicitEndMs)
                 if (plainText.isNotEmpty()) {
                     rawEntries.add(RawEntry(ts, explicitEndMs, plainText, words))
                 }
@@ -253,6 +253,11 @@ object LyricsParser {
             val item = pending[idx]
             val nextTs = if (idx + 1 < pending.size) pending[idx + 1].startMs else item.startMs + 5_000L
             val resolvedEnd = item.explicitEndMs?.coerceAtLeast(item.startMs) ?: nextTs.coerceAtLeast(item.startMs)
+            val normalizedWords = normalizeWords(
+                words = item.words,
+                lineEndMs = resolvedEnd,
+                hasExplicitEnd = item.explicitEndMs != null
+            )
             merged.add(
                 LyricLine(
                     startMs = item.startMs,
@@ -260,7 +265,7 @@ object LyricsParser {
                     text = item.text,
                     translation = item.translation,
                     transliteration = item.transliteration,
-                    words = item.words
+                    words = normalizedWords
                 )
             )
         }
@@ -292,7 +297,11 @@ object LyricsParser {
         return ans
     }
 
-    private fun parseEnhancedWords(body: String, lineStartMs: Long): Pair<String, List<LyricWord>> {
+    private fun parseEnhancedWords(
+        body: String,
+        lineStartMs: Long,
+        explicitEndMs: Long?
+    ): Pair<String, List<LyricWord>> {
         val matches = WORD_TAG_REGEX.findAll(body).toList()
         if (matches.isEmpty()) return body.trim() to emptyList()
         val words = ArrayList<LyricWord>(matches.size + 1)
@@ -315,13 +324,47 @@ object LyricsParser {
             val textStart = m.range.last + 1
             val textEnd = if (idx + 1 < matches.size) matches[idx + 1].range.first else body.length
             val seg = body.substring(textStart, textEnd)
-            val nextStart = if (idx + 1 < matches.size) parseLrcTimestamp(matches[idx + 1]) ?: start else start + 300L
+            val nextStart = if (idx + 1 < matches.size) {
+                parseLrcTimestamp(matches[idx + 1]) ?: start
+            } else {
+                // 行尾最后一个词优先使用已提取的 SPL 行尾结束时间戳 explicitEndMs
+                explicitEndMs?.takeIf { it >= start } ?: (start + 300L)
+            }
             if (seg.isNotEmpty()) {
                 sb.append(seg)
                 words.add(LyricWord(start, nextStart.coerceAtLeast(start), seg))
             }
         }
         return sb.toString().trim() to words
+    }
+
+    /**
+     * 规范化真实逐字时间戳（不伪造普通 LRC 逐字时间）：
+     * - 修正异常非递增时间戳；
+     * - 若 SPL 行尾无显式结束时间，使用推断行尾时长补充最后一个词的结束时间。
+     */
+    internal fun normalizeWords(
+        words: List<LyricWord>,
+        lineEndMs: Long,
+        hasExplicitEnd: Boolean
+    ): List<LyricWord> {
+        if (words.isEmpty()) return emptyList()
+        val out = ArrayList<LyricWord>(words.size)
+        var prevStart = 0L
+        for (i in words.indices) {
+            val w = words[i]
+            if (w.text.isEmpty()) continue
+            val safeStart = if (out.isEmpty()) w.startMs.coerceAtLeast(0L) else w.startMs.coerceAtLeast(prevStart)
+            val isLast = i == words.lastIndex
+            val rawEnd = when {
+                isLast && !hasExplicitEnd && lineEndMs > safeStart -> lineEndMs
+                else -> w.endMs
+            }
+            val safeEnd = rawEnd.coerceAtLeast(safeStart)
+            out.add(LyricWord(startMs = safeStart, endMs = safeEnd, text = w.text))
+            prevStart = safeStart
+        }
+        return out
     }
 
     private fun parseLrcTimestamp(match: MatchResult): Long? {

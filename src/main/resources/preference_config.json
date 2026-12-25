@@ -125,6 +125,76 @@
           "default_value": false
         },
         {
+          "key": "mini_lyrics.word_by_word_highlight",
+          "type": "switch",
+          "title": "逐字高亮同步",
+          "summary": "当歌词包含真实逐字时间戳时，跟随播放进度平滑高亮（普通 LRC 自动降级显示，与换句动画独立）",
+          "default_value": true
+        },
+        {
+          "key": "mini_lyrics.bottom_info_mode",
+          "type": "list",
+          "title": "底部信息显示模式",
+          "summary": "控制无翻译时迷你歌词第二行显示的歌曲信息格式",
+          "entries": [
+            "仅歌名",
+            "歌名 - 歌手",
+            "歌手 - 歌名",
+            "不显示"
+          ],
+          "entry_values": [
+            "title_only",
+            "title_artist",
+            "artist_title",
+            "none"
+          ],
+          "default_value": "title_artist"
+        },
+        {
+          "key": "mini_lyrics.animation_type",
+          "type": "list",
+          "title": "歌词切换动画",
+          "summary": "选择歌词更新与切歌时的统一动画效果（修改后立即生效并在底栏实时预览）",
+          "entries": [
+            "无动画",
+            "淡入淡出（默认）",
+            "垂直滚动",
+            "平滑滑动",
+            "缩放淡入",
+            "逐字显示"
+          ],
+          "entry_values": [
+            "none",
+            "fade",
+            "vertical_scroll",
+            "slide",
+            "scale_fade",
+            "typewriter"
+          ],
+          "default_value": "fade"
+        },
+        {
+          "key": "mini_lyrics.animation_duration_ms",
+          "type": "list",
+          "title": "动画时长（毫秒）",
+          "summary": "控制歌词更新与切歌过渡动画的持续时间",
+          "entries": [
+            "160 ms（敏捷）",
+            "220 ms（较快）",
+            "260 ms（适中）",
+            "340 ms（柔和）",
+            "450 ms（舒缓）"
+          ],
+          "entry_values": [
+            "160",
+            "220",
+            "260",
+            "340",
+            "450"
+          ],
+          "default_value": "260"
+        },
+        {
           "key": "mini_lyrics.scroll_speed_dp_per_sec",
           "type": "list",
           "title": "歌词滚动速度（dp/秒）",

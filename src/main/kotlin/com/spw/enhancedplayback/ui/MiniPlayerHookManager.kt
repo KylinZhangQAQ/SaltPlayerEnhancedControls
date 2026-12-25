@@ -6,9 +6,6 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -33,7 +30,7 @@ import androidx.compose.ui.unit.dp
 import com.spw.enhancedplayback.compat.HostMiniPlayerScanner
 import com.spw.enhancedplayback.compat.MiniPlayerTargets
 import com.spw.enhancedplayback.config.ConfigStore
-import com.spw.enhancedplayback.config.LyricsFallbackMode
+import com.spw.enhancedplayback.config.LyricAnimationType
 import com.spw.enhancedplayback.config.MiniLyricsConfig
 import com.spw.enhancedplayback.logger.LogLevel
 import com.spw.enhancedplayback.logger.PluginLogger
@@ -62,22 +59,6 @@ private enum class MiniBarMode {
     MINI_LYRICS,
     TITLE
 }
-
-private data class MiniBarDisplayModel(
-    val mode: MiniBarMode,
-    val transitionKey: String,
-    val primaryText: String,
-    val secondaryText: String,
-    val scrollResetKey: String,
-    val scrollEnabled: Boolean,
-    val secondaryScrollEnabled: Boolean = false,
-    val secondaryScrollResetKey: String = "",
-    val scrollPaused: Boolean,
-    val speedDpPerSec: Float,
-    val startPauseMs: Long,
-    val endPauseMs: Long,
-    val onlyWhenOverflow: Boolean
-)
 
 internal fun shouldWantMiniLyrics(
     miniLyricsEnabled: Boolean,
@@ -146,6 +127,7 @@ class MiniPlayerHookManager(
     private val isMenuPopupOpen = MutableStateFlow(false)
     private val controlsFullyHidden = MutableStateFlow(false)
     private val lyricsStillVisible = MutableStateFlow(false)
+    private val animationPreviewNonce = MutableStateFlow(0)
     private val menuPopupTracker = MenuPopupTracker()
 
     private var targets: MiniPlayerTargets? = null
@@ -154,6 +136,8 @@ class MiniPlayerHookManager(
     private var hoverExitTask: ScheduledFuture<*>? = null
     @Volatile
     private var lastCollapsedBarState: Boolean? = null
+    @Volatile
+    private var lastAnimationSignature: String? = null
 
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "spw-enhanced-ui-hooks").apply { isDaemon = true }
@@ -161,11 +145,21 @@ class MiniPlayerHookManager(
 
     fun start() {
         active.set(true)
+        val initialMini = configStore.config.value.miniLyrics
+        lastAnimationSignature = "${initialMini.animationType.value}:${initialMini.animationDurationMs}"
         worker.execute { syncHooks() }
     }
 
     fun onConfigChanged() {
         if (!active.get()) return
+        val mini = configStore.config.value.miniLyrics
+        val signature = "${mini.animationType.value}:${mini.animationDurationMs}"
+        val prev = lastAnimationSignature
+        lastAnimationSignature = signature
+        if (prev != null && prev != signature) {
+            // 设置中切换动画类型或时长后立即在底栏触发一次不干扰播放状态的实时预览过渡
+            animationPreviewNonce.value = animationPreviewNonce.value + 1
+        }
         worker.execute { syncHooks() }
     }
 
@@ -397,14 +391,18 @@ class MiniPlayerHookManager(
         val hovered by isBarHovered.collectAsState()
         val menuPopupOpen by isMenuPopupOpen.collectAsState()
         val controlsHidden by controlsFullyHidden.collectAsState()
+        val previewNonce by animationPreviewNonce.collectAsState()
 
         // 保存真实父 Row 与原宿主同级 Column 的原始/已应用 Modifier，退出时自动恢复
         val clippedParentRef = remember { arrayOfNulls<Any>(3) }
         val hiddenSiblingRef = remember { arrayOfNulls<Any>(3) }
-        val lastLyricsModelRef = remember { arrayOfNulls<MiniBarDisplayModel>(1) }
-        // 将原文与翻译两行的滚动进度提升至稳定父组件，防止悬停超过 150ms 歌词分支卸载后滚动进度丢失
+        val lastLyricsSnapshotRef = remember { arrayOfNulls<MiniLyricsSlotSnapshot>(1) }
+        // 将原文与翻译两行的滚动进度及打字机已播记录提升至稳定父组件，
+        // 防止悬停超过 150ms 歌词分支卸载后滚动进度丢失或返回歌词时误重播 TYPEWRITER
         val primaryLyricProgress = remember { MarqueeProgressMemory() }
         val secondaryLyricProgress = remember { MarqueeProgressMemory() }
+        val primaryTypewriterMemory = remember { TypewriterPlayedMemory() }
+        val secondaryTypewriterMemory = remember { TypewriterPlayedMemory() }
         DisposableEffect(Unit) {
             onDispose {
                 lyricsStillVisible.value = false
@@ -414,15 +412,15 @@ class MiniPlayerHookManager(
             }
         }
 
-        val title = track.title
-        val artist = track.artist
-        if (title.isBlank() && artist.isBlank() && lyricsState.currentLine == null) {
+        val songIdentity = remember(track.stableKey, track.title, track.artist) {
+            SongIdentityState.fromTrack(track)
+        }
+        if (songIdentity.title.isBlank() && songIdentity.artist.isBlank() && lyricsState.currentLine == null) {
             SideEffect {
                 if (lyricsStillVisible.value) lyricsStillVisible.value = false
             }
             return
         }
-        val trackKey = track.stableKey.ifBlank { "$title|$artist" }
 
         val wantMiniLyrics = shouldWantMiniLyrics(
             miniLyricsEnabled = cfg.miniLyrics.enabled,
@@ -431,40 +429,19 @@ class MiniPlayerHookManager(
             menuPopupOpen = menuPopupOpen
         )
         val controlsReadyForLyrics = controlsHidden || originalControlMethod == null
-        val activeLine = lyricsState.currentLine
-        val fallbackSubtitle = when {
-            title.isNotBlank() && artist.isNotBlank() -> "$title - $artist"
-            title.isNotBlank() -> title
-            else -> artist
-        }
-        val (lyricPrimary, lyricSecondary) = if (activeLine != null) {
-            MiniLyricsCoordinator.formatDisplayLines(activeLine, cfg.miniLyrics, fallbackSubtitle)
-        } else {
-            "" to ""
-        }
-        val hasRenderableLyrics = lyricPrimary.isNotBlank()
+        val liveLyricsSnapshot = resolveMiniLyricsSlots(
+            song = songIdentity,
+            lyricsState = lyricsState,
+            cfg = cfg.miniLyrics,
+            scrollPaused = hovered && cfg.miniLyrics.restoreOnHover,
+            previewNonce = previewNonce
+        )
+        val hasRenderableLyrics = liveLyricsSnapshot != null
 
-        val liveLyricsModel = if (hasRenderableLyrics) {
-            val secondaryScroll = shouldScrollSecondaryLyric(activeLine, cfg.miniLyrics)
-            val effectiveLyricTrackKey = lyricsState.trackKey.ifBlank { trackKey }
-            MiniBarDisplayModel(
-                mode = MiniBarMode.MINI_LYRICS,
-                // 仅在歌词换行（lineIndex 变化）时触发淡入淡出，逐字推进绝不触发闪烁
-                transitionKey = "LYRICS:$effectiveLyricTrackKey:${lyricsState.lineIndex}",
-                primaryText = lyricPrimary,
-                secondaryText = lyricSecondary,
-                scrollResetKey = "LYRICS:$effectiveLyricTrackKey:${lyricsState.lineIndex}:$lyricPrimary",
-                scrollEnabled = true,
-                secondaryScrollEnabled = secondaryScroll,
-                secondaryScrollResetKey = "LYRICS_SUB:$effectiveLyricTrackKey:${lyricsState.lineIndex}:$lyricSecondary",
-                scrollPaused = hovered && cfg.miniLyrics.restoreOnHover,
-                speedDpPerSec = cfg.miniLyrics.scrollSpeedDpPerSec,
-                startPauseMs = cfg.miniLyrics.startPauseMs,
-                endPauseMs = cfg.miniLyrics.endPauseMs,
-                onlyWhenOverflow = true
-            )
-        } else {
-            null
+        // 切歌时立即丢弃上一曲的缓存快照，杜绝旧歌曲残留在淡出层中
+        val cachedSnapshot = lastLyricsSnapshotRef[0]
+        if (cachedSnapshot != null && songIdentity.trackKey.isNotBlank() && cachedSnapshot.trackKey != songIdentity.trackKey) {
+            lastLyricsSnapshotRef[0] = null
         }
 
         // 双向两段式切换时序：
@@ -473,9 +450,9 @@ class MiniPlayerHookManager(
         //   彻底杜绝歌词被提前裁切到歌曲标题窄宽度的问题。
         // - 鼠标移出（标题 -> 歌词）：先让标题与控制栏在原三段布局中同步淡出（150ms），待 controlsHidden = true
         //   且控制栏退出布局释放全宽后，再在全宽容器内淡入完整歌词（220ms）。
-        val shouldShowLyrics = wantMiniLyrics && controlsReadyForLyrics && liveLyricsModel != null
+        val shouldShowLyrics = wantMiniLyrics && controlsReadyForLyrics && liveLyricsSnapshot != null
         if (shouldShowLyrics) {
-            lastLyricsModelRef[0] = liveLyricsModel
+            lastLyricsSnapshotRef[0] = liveLyricsSnapshot
         }
         val lyricsAlpha by animateFloatAsState(
             targetValue = if (shouldShowLyrics) 1f else 0f,
@@ -484,10 +461,10 @@ class MiniPlayerHookManager(
                 easing = FastOutSlowInEasing
             )
         )
-        val activeLyricsModel = if (shouldShowLyrics) liveLyricsModel else (lastLyricsModelRef[0] ?: liveLyricsModel)
-        val isLyricsLayerActive = shouldShowLyrics || (lyricsAlpha > 0.01f && activeLyricsModel != null)
+        val activeLyricsSnapshot = if (shouldShowLyrics) liveLyricsSnapshot else (lastLyricsSnapshotRef[0] ?: liveLyricsSnapshot)
+        val isLyricsLayerActive = shouldShowLyrics || (lyricsAlpha > 0.01f && activeLyricsSnapshot != null)
         if (!isLyricsLayerActive && !shouldShowLyrics) {
-            lastLyricsModelRef[0] = null
+            lastLyricsSnapshotRef[0] = null
         }
         SideEffect {
             if (lyricsStillVisible.value != isLyricsLayerActive) {
@@ -505,34 +482,31 @@ class MiniPlayerHookManager(
             )
         )
 
-        val fallbackCombined = wantMiniLyrics &&
-            cfg.miniLyrics.fallbackMode == LyricsFallbackMode.COMBINED_LINE &&
-            title.isNotBlank() && artist.isNotBlank()
-        val titleModel = MiniBarDisplayModel(
-            mode = MiniBarMode.TITLE,
-            transitionKey = "TITLE:$trackKey:$fallbackCombined",
-            primaryText = if (fallbackCombined) "$title - $artist" else title,
-            secondaryText = if (fallbackCombined) "" else artist,
-            scrollResetKey = "TITLE:$trackKey:${if (fallbackCombined) "$title - $artist" else title}",
+        val titleSnapshot = resolveTitleBarSlots(
+            song = songIdentity,
+            wantMiniLyrics = wantMiniLyrics,
+            fallbackMode = cfg.miniLyrics.fallbackMode,
             scrollEnabled = cfg.scrollingTitle.enabled,
-            scrollPaused = false,
             speedDpPerSec = cfg.scrollingTitle.speedDpPerSec,
             startPauseMs = cfg.scrollingTitle.startPauseMs,
             endPauseMs = cfg.scrollingTitle.endPauseMs,
-            onlyWhenOverflow = cfg.scrollingTitle.onlyWhenOverflow
+            onlyWhenOverflow = cfg.scrollingTitle.onlyWhenOverflow,
+            animationType = cfg.miniLyrics.animationType,
+            animationDurationMs = cfg.miniLyrics.animationDurationMs,
+            previewNonce = if (isLyricsLayerActive) 0 else previewNonce
         )
 
-        // 采样 DEBUG 追踪：记录双向两段式切换状态与文本内容
-        val activeMode = if (isLyricsLayerActive && activeLyricsModel != null) MiniBarMode.MINI_LYRICS else MiniBarMode.TITLE
-        val logModel = if (activeMode == MiniBarMode.MINI_LYRICS && activeLyricsModel != null) activeLyricsModel else titleModel
+        // 采样 DEBUG 追踪：记录双向两段式切换状态与局部槽位内容
+        val activeMode = if (isLyricsLayerActive && activeLyricsSnapshot != null) MiniBarMode.MINI_LYRICS else MiniBarMode.TITLE
         logger.logSampled(
-            sampleKey = "render:${logModel.transitionKey}:$activeMode",
+            sampleKey = "render:${activeLyricsSnapshot?.primary?.contentKey ?: titleSnapshot.contentKey}:$activeMode",
             minIntervalMs = 2000L,
             level = LogLevel.DEBUG,
             tag = TAG,
-            message = "底栏渲染追踪: mode=$activeMode, hovered=$hovered, " +
-                "lyricsActive=$isLyricsLayerActive, controlsHidden=$controlsHidden, " +
-                "primary='${logModel.primaryText}', secondary='${logModel.secondaryText}'"
+            message = "底栏渲染追踪: mode=$activeMode, anim=${cfg.miniLyrics.animationType.value}/${cfg.miniLyrics.animationDurationMs}ms, " +
+                "hovered=$hovered, lyricsActive=$isLyricsLayerActive, controlsHidden=$controlsHidden, " +
+                "primary='${activeLyricsSnapshot?.primary?.text ?: titleSnapshot.primaryText}', " +
+                "secondary='${activeLyricsSnapshot?.secondary?.text ?: titleSnapshot.secondaryText}'"
         )
 
         // 严格还原 SPW 原生 Collapse 排版参数（MiniPlayerCoverItem.kt:233）：
@@ -562,14 +536,14 @@ class MiniPlayerHookManager(
         ) {
             // 关键：歌词分支与标题分支彼此独立挂载，绝不共享同一个 AnimatedContent 跨越模式切换，
             // 确保阶段 1 完全淡出后阶段 2 直接卸载旧分支，杜绝旧歌词残留到窄标题槽位中继续淡出。
-            if (isLyricsLayerActive && activeLyricsModel != null) {
+            if (isLyricsLayerActive && activeLyricsSnapshot != null) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .graphicsLayer { alpha = lyricsAlpha }
                 ) {
-                    MiniBarTextContent(
-                        model = activeLyricsModel,
+                    MiniLyricsLayeredContent(
+                        snapshot = activeLyricsSnapshot,
                         mainColor = mainColor,
                         subColor = subColor,
                         mainStyle = mainStyle,
@@ -577,6 +551,8 @@ class MiniPlayerHookManager(
                         nativeTitleFontSize = nativeTitleFontSize,
                         primaryProgressMemory = primaryLyricProgress,
                         secondaryProgressMemory = secondaryLyricProgress,
+                        primaryTypewriterMemory = primaryTypewriterMemory,
+                        secondaryTypewriterMemory = secondaryTypewriterMemory,
                         onMarqueeDebugLog = { msg -> logger.debug(TAG, msg) }
                     )
                 }
@@ -586,8 +562,8 @@ class MiniPlayerHookManager(
                         .fillMaxWidth()
                         .graphicsLayer { alpha = titleAlpha }
                 ) {
-                    MiniBarTextContent(
-                        model = titleModel,
+                    MiniBarTitleContent(
+                        snapshot = titleSnapshot,
                         mainColor = mainColor,
                         subColor = subColor,
                         mainStyle = mainStyle,
@@ -599,70 +575,175 @@ class MiniPlayerHookManager(
         }
     }
 
+    /**
+     * 迷你歌词双行独立槽位渲染器：
+     * - 第一行（原文歌词）与第二行（翻译/音译 或 底部歌名-歌手）各自拥有独立的 clipToBounds AnimatedContent；
+     * - 单语换句（场景 A）：第二行 contentKey 仅绑定曲目与歌名-歌手，恒定不变、像素级静止零闪烁；
+     * - 双语同步换句（场景 B）：两行在同一帧原子提交并共享完全一致的 buildUnifiedContentTransform；
+     * - 仅翻译变化（场景 C）：第一行 contentKey 不变保持稳定，仅第二行执行局部动画；
+     * - 切歌（场景 E）：两行同时感知 trackKey 变化，使用同一套切歌过渡视觉语言。
+     */
     @Composable
-    private fun MiniBarTextContent(
-        model: MiniBarDisplayModel,
+    private fun MiniLyricsLayeredContent(
+        snapshot: MiniLyricsSlotSnapshot,
         mainColor: androidx.compose.ui.graphics.Color,
         subColor: androidx.compose.ui.graphics.Color,
         mainStyle: androidx.compose.ui.text.TextStyle,
         subStyle: androidx.compose.ui.text.TextStyle,
         nativeTitleFontSize: androidx.compose.ui.unit.TextUnit,
-        primaryProgressMemory: MarqueeProgressMemory? = null,
-        secondaryProgressMemory: MarqueeProgressMemory? = null,
-        onMarqueeDebugLog: ((String) -> Unit)? = null
+        primaryProgressMemory: MarqueeProgressMemory,
+        secondaryProgressMemory: MarqueeProgressMemory,
+        primaryTypewriterMemory: TypewriterPlayedMemory,
+        secondaryTypewriterMemory: TypewriterPlayedMemory,
+        onMarqueeDebugLog: (String) -> Unit
     ) {
-        AnimatedContent(
-            targetState = model,
-            contentKey = { it.transitionKey },
-            transitionSpec = {
-                // 仅用于同模式内的换句/切歌纯透明度交叉淡入淡出，显式关闭 SizeTransform（using(null)）
-                (fadeIn(
-                    animationSpec = tween(durationMillis = 250, easing = FastOutSlowInEasing)
-                ) togetherWith fadeOut(
-                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
-                )).using(null)
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) { current ->
-            Column(modifier = Modifier.fillMaxWidth()) {
-                MarqueeText(
-                    text = current.primaryText,
-                    resetKey = current.scrollResetKey,
-                    enabled = current.scrollEnabled,
-                    paused = current.scrollPaused,
-                    speedDpPerSec = current.speedDpPerSec,
-                    startPauseMs = current.startPauseMs,
-                    endPauseMs = current.endPauseMs,
-                    onlyWhenOverflow = current.onlyWhenOverflow,
-                    color = mainColor,
-                    style = mainStyle,
-                    fontSize = nativeTitleFontSize,
-                    fontWeight = FontWeight.Bold,
-                    progressMemory = primaryProgressMemory,
-                    debugTag = if (primaryProgressMemory != null) "PRIMARY" else null,
-                    onDebugLog = onMarqueeDebugLog
-                )
-                if (current.secondaryText.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(2.dp))
-                    if (current.secondaryScrollEnabled) {
-                        // 第二行翻译/音译拥有独立的 MarqueeText 实例与独立 ScrollState，
-                        // 与第一行原文分别测量、独立滚动、独立重置，并共享相同的速度/停顿与暂停态。
-                        MarqueeText(
-                            text = current.secondaryText,
-                            resetKey = current.secondaryScrollResetKey,
-                            enabled = true,
-                            paused = current.scrollPaused,
-                            speedDpPerSec = current.speedDpPerSec,
-                            startPauseMs = current.startPauseMs,
-                            endPauseMs = current.endPauseMs,
-                            onlyWhenOverflow = current.onlyWhenOverflow,
-                            color = subColor,
-                            style = subStyle,
-                            progressMemory = secondaryProgressMemory,
-                            debugTag = if (secondaryProgressMemory != null) "SECONDARY" else null,
-                            onDebugLog = onMarqueeDebugLog
+        val isTypewriter = snapshot.animationType == LyricAnimationType.TYPEWRITER
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Box(modifier = Modifier.fillMaxWidth().clipToBounds()) {
+                AnimatedContent(
+                    targetState = snapshot.primary,
+                    contentKey = { it.contentKey },
+                    transitionSpec = {
+                        buildUnifiedContentTransform(
+                            animationType = snapshot.animationType,
+                            durationMs = snapshot.animationDurationMs,
+                            isTrackSwitch = initialState.trackKey != targetState.trackKey
                         )
-                    } else {
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { primary ->
+                    // 将播放态与 Seek 同步版本局部收集在第一行槽位内部，绝不扩散到底部歌名-歌手或外层底栏
+                    val isPlaying by playbackHub.isPlaying.collectAsState()
+                    val timelineSyncVersion by playbackHub.timelineSyncVersion.collectAsState()
+                    MarqueeText(
+                        text = primary.text,
+                        resetKey = primary.scrollResetKey,
+                        enabled = true,
+                        paused = snapshot.scrollPaused,
+                        speedDpPerSec = snapshot.speedDpPerSec,
+                        startPauseMs = snapshot.startPauseMs,
+                        endPauseMs = snapshot.endPauseMs,
+                        onlyWhenOverflow = true,
+                        color = mainColor,
+                        style = mainStyle,
+                        fontSize = nativeTitleFontSize,
+                        fontWeight = FontWeight.Bold,
+                        progressMemory = primaryProgressMemory,
+                        karaokeWords = primary.words,
+                        wordByWordEnabled = primary.wordByWordEnabled,
+                        karaokeOffsetMs = primary.offsetMs,
+                        isPlaying = isPlaying,
+                        timelineSyncVersion = timelineSyncVersion,
+                        positionProvider = playbackHub::estimatedPositionMs,
+                        typewriterEnabled = isTypewriter,
+                        typewriterKey = primary.contentKey,
+                        typewriterDurationMs = snapshot.animationDurationMs,
+                        typewriterPlayedMemory = primaryTypewriterMemory,
+                        debugTag = "PRIMARY",
+                        onDebugLog = onMarqueeDebugLog
+                    )
+                }
+            }
+
+            if (snapshot.secondary.kind != SecondarySlotKind.EMPTY) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Box(modifier = Modifier.fillMaxWidth().clipToBounds()) {
+                    AnimatedContent(
+                        targetState = snapshot.secondary,
+                        contentKey = { it.contentKey },
+                        transitionSpec = {
+                            buildUnifiedContentTransform(
+                                animationType = snapshot.animationType,
+                                durationMs = snapshot.animationDurationMs,
+                                isTrackSwitch = initialState.trackKey != targetState.trackKey
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { secondary ->
+                        when (secondary.kind) {
+                            SecondarySlotKind.TRANSLATION -> {
+                                MarqueeText(
+                                    text = secondary.text,
+                                    resetKey = secondary.scrollResetKey,
+                                    enabled = true,
+                                    paused = snapshot.scrollPaused,
+                                    speedDpPerSec = snapshot.speedDpPerSec,
+                                    startPauseMs = snapshot.startPauseMs,
+                                    endPauseMs = snapshot.endPauseMs,
+                                    onlyWhenOverflow = true,
+                                    color = subColor,
+                                    style = subStyle,
+                                    progressMemory = secondaryProgressMemory,
+                                    typewriterEnabled = isTypewriter,
+                                    typewriterKey = secondary.contentKey,
+                                    typewriterDurationMs = snapshot.animationDurationMs,
+                                    typewriterPlayedMemory = secondaryTypewriterMemory,
+                                    debugTag = "SECONDARY",
+                                    onDebugLog = onMarqueeDebugLog
+                                )
+                            }
+                            SecondarySlotKind.SONG_META -> {
+                                Text(
+                                    text = secondary.text,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = subColor,
+                                    style = subStyle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            SecondarySlotKind.EMPTY -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 标题/悬停控制栏歌曲信息渲染器：
+     * - 鼠标移入/移出底栏始终由外层 titleAlpha/lyricsAlpha 执行原有淡入淡出，绝不触发 TYPEWRITER 逐字展现；
+     * - 同处于标题模式内切歌时，仍通过 buildUnifiedContentTransform 保持切歌过渡统一。
+     */
+    @Composable
+    private fun MiniBarTitleContent(
+        snapshot: TitleBarSlotSnapshot,
+        mainColor: androidx.compose.ui.graphics.Color,
+        subColor: androidx.compose.ui.graphics.Color,
+        mainStyle: androidx.compose.ui.text.TextStyle,
+        subStyle: androidx.compose.ui.text.TextStyle,
+        nativeTitleFontSize: androidx.compose.ui.unit.TextUnit
+    ) {
+        Box(modifier = Modifier.fillMaxWidth().clipToBounds()) {
+            AnimatedContent(
+                targetState = snapshot,
+                contentKey = { it.contentKey },
+                transitionSpec = {
+                    buildUnifiedContentTransform(
+                        animationType = snapshot.animationType,
+                        durationMs = snapshot.animationDurationMs,
+                        isTrackSwitch = initialState.trackKey != targetState.trackKey
+                    )
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { current ->
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    MarqueeText(
+                        text = current.primaryText,
+                        resetKey = current.scrollResetKey,
+                        enabled = current.scrollEnabled,
+                        paused = false,
+                        speedDpPerSec = current.speedDpPerSec,
+                        startPauseMs = current.startPauseMs,
+                        endPauseMs = current.endPauseMs,
+                        onlyWhenOverflow = current.onlyWhenOverflow,
+                        color = mainColor,
+                        style = mainStyle,
+                        fontSize = nativeTitleFontSize,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (current.secondaryText.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = current.secondaryText,
                             modifier = Modifier.fillMaxWidth(),

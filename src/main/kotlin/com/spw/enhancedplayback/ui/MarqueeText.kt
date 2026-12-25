@@ -14,12 +14,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import com.moriafly.salt.ui.Text
+import com.spw.enhancedplayback.lyrics.LyricWord
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 
@@ -134,22 +136,43 @@ fun MarqueeText(
     fontSize: TextUnit = TextUnit.Unspecified,
     fontWeight: FontWeight? = null,
     progressMemory: MarqueeProgressMemory? = null,
+    karaokeWords: List<LyricWord> = emptyList(),
+    wordByWordEnabled: Boolean = false,
+    karaokeOffsetMs: Long = 0L,
+    isPlaying: Boolean = false,
+    timelineSyncVersion: Long = 0L,
+    positionProvider: (() -> Long)? = null,
+    typewriterEnabled: Boolean = false,
+    typewriterKey: String = "",
+    typewriterDurationMs: Int = 260,
+    typewriterPlayedMemory: TypewriterPlayedMemory? = null,
     debugTag: String? = null,
     onDebugLog: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     if (!enabled) {
+        val staticLayoutRef = remember(resetKey, text) { arrayOfNulls<TextLayoutResult>(1) }
         Box(modifier = modifier.fillMaxWidth().clipToBounds()) {
-            Text(
+            DiscreteTypewriterBox(
                 text = text,
-                modifier = Modifier.fillMaxWidth(),
-                color = color,
-                fontSize = fontSize,
-                fontWeight = fontWeight,
-                style = style,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+                revealKey = typewriterKey.ifEmpty { resetKey.toString() },
+                enabled = typewriterEnabled,
+                durationMs = typewriterDurationMs,
+                layoutProvider = { staticLayoutRef[0] },
+                playedMemory = typewriterPlayedMemory
+            ) {
+                Text(
+                    text = text,
+                    modifier = Modifier.fillMaxWidth(),
+                    color = color,
+                    fontSize = fontSize,
+                    fontWeight = fontWeight,
+                    style = style,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { staticLayoutRef[0] = it }
+                )
+            }
         }
         return
     }
@@ -329,21 +352,38 @@ fun MarqueeText(
         }
     }
 
+    val textLayoutRef = remember(resetKey, text) { arrayOfNulls<TextLayoutResult>(1) }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
             .clipToBounds()
             .horizontalScroll(scrollState, enabled = false)
     ) {
-        Text(
+        DiscreteTypewriterBox(
             text = text,
-            color = color,
-            fontSize = fontSize,
-            fontWeight = fontWeight,
-            style = style,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Visible
-        )
+            revealKey = typewriterKey.ifEmpty { resetKey.toString() },
+            enabled = typewriterEnabled,
+            durationMs = typewriterDurationMs,
+            layoutProvider = { textLayoutRef[0] },
+            playedMemory = typewriterPlayedMemory
+        ) {
+            KaraokeLyricText(
+                text = text,
+                resetKey = resetKey,
+                words = karaokeWords,
+                wordByWordEnabled = wordByWordEnabled,
+                offsetMs = karaokeOffsetMs,
+                isPlaying = isPlaying,
+                paused = paused,
+                timelineSyncVersion = timelineSyncVersion,
+                positionProvider = positionProvider,
+                color = color,
+                fontSize = fontSize,
+                fontWeight = fontWeight,
+                style = style,
+                onTextLayout = { textLayoutRef[0] = it }
+            )
+        }
     }
 }

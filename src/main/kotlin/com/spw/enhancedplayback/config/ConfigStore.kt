@@ -58,7 +58,8 @@ class ConfigStore(
             "scrolling_title.end_pause_ms" to listOf(500, 800, 1000, 1200, 1500, 2000, 3000),
             "mini_lyrics.scroll_speed_dp_per_sec" to listOf(18, 26, 34, 45, 60, 75),
             "mini_lyrics.start_pause_ms" to listOf(400, 600, 800, 1000, 1500, 2000, 3000),
-            "mini_lyrics.end_pause_ms" to listOf(400, 600, 800, 1000, 1500, 2000, 3000)
+            "mini_lyrics.end_pause_ms" to listOf(400, 600, 800, 1000, 1500, 2000, 3000),
+            "mini_lyrics.animation_duration_ms" to listOf(160, 220, 260, 340, 450)
         )
 
         /**
@@ -119,6 +120,14 @@ class ConfigStore(
                 enabled = helper.getBool("mini_lyrics.enabled", true),
                 showTranslation = helper.getBool("mini_lyrics.show_translation", true),
                 showTransliteration = helper.getBool("mini_lyrics.show_transliteration", false),
+                wordByWordHighlight = helper.getBool("mini_lyrics.word_by_word_highlight", true),
+                bottomInfoMode = BottomInfoDisplayMode.parse(
+                    helper.getString("mini_lyrics.bottom_info_mode", BottomInfoDisplayMode.TITLE_ARTIST.value)
+                ),
+                animationType = LyricAnimationType.parse(
+                    helper.getString("mini_lyrics.animation_type", LyricAnimationType.FADE.value)
+                ),
+                animationDurationMs = helper.getInt("mini_lyrics.animation_duration_ms", 260).coerceIn(100, 600),
                 scrollSpeedDpPerSec = helper.getInt("mini_lyrics.scroll_speed_dp_per_sec", 34).coerceIn(14, 90).toFloat(),
                 startPauseMs = helper.getInt("mini_lyrics.start_pause_ms", 1000).coerceIn(200, 3500).toLong(),
                 endPauseMs = helper.getInt("mini_lyrics.end_pause_ms", 1000).coerceIn(200, 3500).toLong(),

@@ -45,6 +45,10 @@ class PlaybackStateHub(
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
+    // 仅在 Seek、切歌或播放态切换时递增，用于暂停态拖动进度条时触发逐字高亮单次同步（不随常规播放高频触发重组）
+    private val _timelineSyncVersion = MutableStateFlow(0L)
+    val timelineSyncVersion: StateFlow<Long> = _timelineSyncVersion.asStateFlow()
+
     private val _playerState = MutableStateFlow(PlaybackExtensionPoint.State.Idle)
     val playerState: StateFlow<PlaybackExtensionPoint.State> = _playerState.asStateFlow()
 
@@ -110,6 +114,7 @@ class PlaybackStateHub(
             anchorRealtimeNanos = System.nanoTime()
         }
         _isPlaying.value = playing
+        _timelineSyncVersion.value = _timelineSyncVersion.value + 1L
         val eventName = when {
             !prev && playing -> if (anchorPositionMs > 0L) "RESUME" else "PLAY"
             prev && !playing -> "PAUSE"
@@ -138,6 +143,7 @@ class PlaybackStateHub(
     fun onSeekTo(positionMs: Long) {
         anchorPositionMs = positionMs.coerceAtLeast(0L)
         anchorRealtimeNanos = System.nanoTime()
+        _timelineSyncVersion.value = _timelineSyncVersion.value + 1L
         memoryManager.onUserSeek(anchorPositionMs)
     }
 
@@ -158,6 +164,7 @@ class PlaybackStateHub(
         runCatching {
             val playing = WorkshopApi.playback.isPlaying()
             _isPlaying.value = playing
+        _timelineSyncVersion.value = _timelineSyncVersion.value + 1L
             anchorRealtimeNanos = System.nanoTime()
             memoryManager.onIsPlayingChanged(playing)
         }
@@ -198,6 +205,8 @@ class PlaybackStateHub(
                 anchorPositionMs = 0L
                 anchorRealtimeNanos = System.nanoTime()
                 _hostLyricsLine.value = null
+                _hostLyricsLines.value = emptyList()
+                _timelineSyncVersion.value = _timelineSyncVersion.value + 1L
             }
             memoryManager.onTrackChanged(
                 trackId = incoming.id,
