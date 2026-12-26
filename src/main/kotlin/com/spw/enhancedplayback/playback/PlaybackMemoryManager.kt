@@ -119,6 +119,13 @@ class PlaybackMemoryManager(
     private var startupCompleted: Boolean = false
     private var restoredTrackKey: String? = null
 
+    // 启动恢复保护态：恢复非零进度后，在收到真实播放推进、非零有效位置或用户主动 Seek 之前，
+    // 忽略宿主初始化阶段发来的不可信 0ms 回调，并在首次 Seek 落空时允许 onPlayerReady() 幂等补偿一次。
+    private var awaitingRestoreConfirmation: Boolean = false
+    private var restoredTargetPositionMs: Long = 0L
+    private var compensationAttempted: Boolean = false
+    private var playerObservedPositionMs: Long = -1L
+
     private var currentTrack: TrackFingerprint? = null
     private var currentTrackPath: String = ""
     private var currentPositionMs: Long = 0L
@@ -128,6 +135,11 @@ class PlaybackMemoryManager(
 
     fun start() = synchronized(lock) {
         store = loadStore()
+        awaitingRestoreConfirmation = false
+        restoredTargetPositionMs = 0L
+        compensationAttempted = false
+        playerObservedPositionMs = -1L
+        restoredTrackKey = null
         val cfg = configProvider()
         val last = store.lastTrack
         if (cfg.enabled && cfg.restoreOnStartup && last != null) {
@@ -168,15 +180,18 @@ class PlaybackMemoryManager(
             return@synchronized
         }
 
-        // 切歌前先保存上一首进度（前提：不在启动恢复覆盖窗口内）
-        if (cfg.enabled && prev != null && startupCompleted) {
+        // 切歌前先保存上一首进度（前提：不在启动恢复覆盖窗口且不处于未确认恢复保护态）
+        if (cfg.enabled && prev != null && startupCompleted && !awaitingRestoreConfirmation) {
             persistCurrentLocked(reason = "track_switch", finished = false)
         }
 
+        // 切歌立即清理上一首的恢复保护态，避免新歌曲继承旧歌曲恢复目标
+        clearRestoreGuardLocked()
         currentTrack = incoming
         currentTrackPath = path
         currentPositionMs = 0L
         lastSavedPositionMs = -1L
+        playerObservedPositionMs = -1L
 
         logger.info(
             TAG,
@@ -192,6 +207,27 @@ class PlaybackMemoryManager(
     fun onPlayerReady() = synchronized(lock) {
         if (!startupCompleted) {
             tryStartupRestoreIfReadyLocked()
+            return@synchronized
+        }
+        // 首次 Seek 可能在音频引擎尚未就绪时被宿主忽略：就绪后幂等补偿一次，绝不重复跳转
+        val track = currentTrack ?: return@synchronized
+        val targetPos = restoredTargetPositionMs
+        if (awaitingRestoreConfirmation &&
+            !compensationAttempted &&
+            targetPos > 0L &&
+            restoredTrackKey == trackKeyOf(track) &&
+            playerObservedPositionMs in 0L..STARTUP_ZERO_TOLERANCE_MS
+        ) {
+            compensationAttempted = true
+            try {
+                logger.info(TAG, "播放器就绪后补偿恢复播放进度: title='${track.title}', seekTo=${targetPos}ms")
+                seekExecutor(targetPos)
+                currentPositionMs = targetPos
+                lastSavedPositionMs = targetPos
+                lastSaveAtMs = clockMs()
+            } catch (t: Throwable) {
+                logger.error(TAG, "播放器就绪补偿恢复失败 (seekTo=${targetPos}ms)", t)
+            }
         }
     }
 
@@ -200,13 +236,24 @@ class PlaybackMemoryManager(
         if (!cfg.enabled) return@synchronized
 
         val safePos = positionMs.coerceAtLeast(0L)
-        currentPositionMs = safePos
+        playerObservedPositionMs = safePos
 
         if (!startupCompleted) {
             tryStartupRestoreIfReadyLocked()
             // 尚未完成启动恢复前，避免初始化的 0ms 进度覆盖磁盘记录
             if (!startupCompleted) return@synchronized
         }
+
+        // 启动恢复保护窗口：恢复非零进度后，若宿主仍回调 0ms（尚未就绪或处于初始暂停态），
+        // 绝不用 0ms 覆盖已保存的非零进度；一旦出现有效非零位置则自然退出保护态。
+        if (awaitingRestoreConfirmation) {
+            if (safePos <= STARTUP_ZERO_TOLERANCE_MS) {
+                return@synchronized
+            }
+            clearRestoreGuardLocked()
+        }
+
+        currentPositionMs = safePos
 
         if (!cfg.autoSave) return@synchronized
         val now = clockMs()
@@ -221,25 +268,49 @@ class PlaybackMemoryManager(
         isPlaying = playing
         val cfg = configProvider()
         if (!cfg.enabled) return@synchronized
-        if (wasPlaying && !playing && startupCompleted) {
+        if (wasPlaying && !playing && startupCompleted && !awaitingRestoreConfirmation) {
             persistCurrentLocked(reason = "pause", finished = false)
         }
     }
 
     fun onUserSeek(positionMs: Long) = synchronized(lock) {
-        currentPositionMs = positionMs.coerceAtLeast(0L)
-        // 如果用户在恢复前手动拖动进度条，则取消启动自动恢复，尊重用户操作
+        val safePos = positionMs.coerceAtLeast(0L)
+        playerObservedPositionMs = safePos
+        val cfg = configProvider()
+
+        // 1. 若在启动自动恢复尚未执行前用户主动拖动，则取消自动恢复并尊重用户选择
         val pending = pendingStartupRestore
-        if (!startupCompleted && pending != null && abs(positionMs - pending.positionMs) > 1500L && positionMs > 1000L) {
-            logger.info(TAG, "检测到用户手动跳转至 ${positionMs}ms，取消启动自动恢复。")
-            pendingStartupRestore = null
-            startupCompleted = true
+        if (!startupCompleted && pending != null) {
+            val isEchoOfPending = abs(safePos - pending.positionMs) <= 1500L && safePos > 0L
+            if (!isEchoOfPending) {
+                logger.info(TAG, "检测到用户手动跳转至 ${safePos}ms，取消启动自动恢复。")
+                pendingStartupRestore = null
+                startupCompleted = true
+                clearRestoreGuardLocked()
+            }
+        }
+
+        // 2. 若正处于启动恢复保护期，区分「插件自身 seekTo 的回声」与「用户主动拖动（含拖回 0ms）」
+        if (awaitingRestoreConfirmation) {
+            val isEchoOfRestore = restoredTargetPositionMs > 0L && abs(safePos - restoredTargetPositionMs) <= 1500L
+            clearRestoreGuardLocked()
+            if (isEchoOfRestore) {
+                currentPositionMs = safePos
+                return@synchronized
+            }
+        }
+
+        currentPositionMs = safePos
+        // 用户主动拖动进度条（包括暂停态拖回 0ms）时立即持久化，确保 0ms 与任意目标位置可靠保存
+        if (cfg.enabled && startupCompleted && currentTrack != null && abs(safePos - lastSavedPositionMs) >= 1000L) {
+            persistCurrentLocked(reason = "user_seek", finished = false)
         }
     }
 
     fun onTrackEnded() = synchronized(lock) {
         val cfg = configProvider()
         if (!cfg.enabled) return@synchronized
+        clearRestoreGuardLocked()
         if (startupCompleted && currentTrack != null) {
             persistCurrentLocked(reason = "ended", finished = true)
         }
@@ -247,10 +318,17 @@ class PlaybackMemoryManager(
 
     fun stop() = synchronized(lock) {
         val cfg = configProvider()
-        if (cfg.enabled && startupCompleted && currentTrack != null) {
+        // 启动后未发生真实播放/确认即关闭或自动重启时，磁盘已保留原始有效记录，避免无意义覆盖
+        if (cfg.enabled && startupCompleted && !awaitingRestoreConfirmation && currentTrack != null) {
             persistCurrentLocked(reason = "plugin_stop", finished = false)
         }
         pendingStartupRestore = null
+    }
+
+    private fun clearRestoreGuardLocked() {
+        awaitingRestoreConfirmation = false
+        restoredTargetPositionMs = 0L
+        compensationAttempted = false
     }
 
     private fun tryStartupRestoreIfReadyLocked() {
@@ -303,35 +381,43 @@ class PlaybackMemoryManager(
             startupCompleted = true
             return
         }
-        if (savedPos < minRestoreMs) {
-            logger.info(TAG, "保存进度 ${savedPos}ms 小于最小恢复位置 ${minRestoreMs}ms，跳过恢复。")
+        if (savedPos <= 0L || savedPos < minRestoreMs) {
+            logger.info(TAG, "保存进度 ${savedPos}ms 小于有效恢复阈值 (${minRestoreMs}ms)，跳过恢复。")
             pendingStartupRestore = null
             startupCompleted = true
+            clearRestoreGuardLocked()
             return
         }
         if (duration > 0L && savedPos >= duration) {
             logger.warn(TAG, "数据校验失败：保存进度 ${savedPos}ms >= 歌曲时长 ${duration}ms，跳过恢复。")
             pendingStartupRestore = null
             startupCompleted = true
+            clearRestoreGuardLocked()
             return
         }
         if (cfg.restartAfterFinished && duration > 0L && (duration - savedPos) <= NEAR_END_THRESHOLD_MS) {
             logger.info(TAG, "剩余时长不足 ${NEAR_END_THRESHOLD_MS}ms（pos=${savedPos}ms, dur=${duration}ms），按配置从头播放。")
             pendingStartupRestore = null
             startupCompleted = true
+            clearRestoreGuardLocked()
             return
         }
 
-        // 仅执行一次 Seek
+        // 仅执行一次 Seek，并开启启动恢复保护期 + 初始化 lastSaveAtMs，防止随后的 0ms 回调反向覆盖磁盘
         pendingStartupRestore = null
         startupCompleted = true
         restoredTrackKey = key
+        awaitingRestoreConfirmation = true
+        restoredTargetPositionMs = savedPos
+        compensationAttempted = false
+        playerObservedPositionMs = -1L
 
         try {
             logger.info(TAG, "恢复播放进度: title='${track.title}', seekTo=${savedPos}ms")
             seekExecutor(savedPos)
             currentPositionMs = savedPos
             lastSavedPositionMs = savedPos
+            lastSaveAtMs = clockMs()
         } catch (t: Throwable) {
             logger.error(TAG, "执行播放进度恢复失败 (seekTo=${savedPos}ms)", t)
         }
@@ -417,6 +503,7 @@ class PlaybackMemoryManager(
     companion object {
         private const val TAG = "PlaybackMemory"
         const val NEAR_END_THRESHOLD_MS = 5_000L
+        private const val STARTUP_ZERO_TOLERANCE_MS = 500L
         private const val MAX_HISTORY_ENTRIES = 50
     }
 }
