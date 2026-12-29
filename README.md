@@ -54,7 +54,7 @@
 
 ### 运行前提
 - **系统**：Windows 10 / Windows 11 (x64)
-- **宿主**：Salt Player for Windows `1.20.0` 及以上版本（支持 Microsoft Store 与 Steam 渠道）
+- **宿主**：Salt Player for Windows `1.21.0`（已适配新版原生迷你歌词布局，并保留 `1.20.x` 结构兼容路径；支持 Microsoft Store 与 Steam 渠道）
 
 ### 安装步骤
 1. 前往 [GitHub Releases](https://github.com/KylinZhangQAQ/SaltPlayerEnhancedControls/releases) 页面下载最新版本的 `.spmod` 安装包（或自行本地构建）。

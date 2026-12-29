@@ -208,7 +208,8 @@ class MiniPlayerHookManager(
                 logger.info(
                     TAG,
                     "宿主底栏结构扫描成功: hoverHook=${found.hoverStateClass != null}, " +
-                        "menuWrapper=${found.menuWrapperClass != null}"
+                        "menuWrapper=${found.menuWrapperClass != null}, " +
+                        "layout=${if (found.trackInfoMethod != null) "1.21+(MiniPlayerTrackInfo)" else "1.20(Collapse)"}"
                 )
             }
             found

@@ -10,12 +10,14 @@ import java.util.zip.ZipFile
 /**
  * 宿主底栏（MiniPlayer）Hook 目标描述符。
  * 所有类名均使用点分格式（如 com.xuncorp.voxzen.ui.player.mini.xxx），供 HookRegistrar 直接使用。
+ * 同时兼容 SPW 1.20.x（Collapse/Expand 结构）与 SPW 1.21.x+（MiniPlayerTrackInfo + 原生内联迷你歌词结构）。
  */
 data class MiniPlayerTargets(
     val miniPlayerClass: String,
     val coverItemClass: String,
-    val collapseMethod: String,
-    val expandMethod: String?,
+    val collapseMethod: String? = null,
+    val expandMethod: String? = null,
+    val trackInfoMethod: String? = null,
     val controlClass: String,
     val controlMethod: String,
     val menuWrapperClass: String?,
@@ -31,6 +33,11 @@ data class MiniPlayerTargets(
 object HostMiniPlayerScanner {
     private const val MINI_PACKAGE_PREFIX = "com/xuncorp/voxzen/ui/player/mini/"
     private const val ANCHOR_CLASS_NAME = "com.xuncorp.voxzen.ui.player.mini.MiniPlayerLayoutScope"
+    private const val ANIMATED_VISIBILITY_OWNER = "androidx/compose/animation/AnimatedVisibilityKt"
+    private const val ANIMATED_VISIBILITY_ROW_DESC =
+        "(Landroidx/compose/foundation/layout/RowScope;ZLandroidx/compose/ui/Modifier;" +
+            "Landroidx/compose/animation/EnterTransition;Landroidx/compose/animation/ExitTransition;" +
+            "Ljava/lang/String;Lkotlin/jvm/functions/Function3;Landroidx/compose/runtime/Composer;II)V"
 
     fun resolveHostArchivePath(): Path? {
         return try {
@@ -48,13 +55,15 @@ object HostMiniPlayerScanner {
 
         var miniPlayerInternal: String? = null
         var coverItemInternal: String? = null
+        var coverItemHasAnimatedVisibility = false
         var collapseMethod: String? = null
         var expandMethod: String? = null
+        var trackInfoMethod: String? = null
         var controlInternal: String? = null
         var controlMethod: String? = null
         var menuInternal: String? = null
 
-        val miniPlayerInvokes = mutableListOf<Triple<String, String, String>>()
+        val invokesByOwner = mutableMapOf<String, MutableList<Triple<String, String, String>>>()
         val wrapperCandidates = mutableListOf<Triple<String, String, String>>() // owner, method, targetOwner
         val hoverCandidates = mutableSetOf<String>()
 
@@ -69,7 +78,7 @@ object HostMiniPlayerScanner {
                 val model = cf.parse(bytes)
                 val owner = model.thisClass().asInternalName()
 
-                // 候选悬停状态 ViewModel：仅含 1 个 MutableState 字段 + (Z)V setter
+                // 候选悬停状态 ViewModel：仅含 1 个 MutableState 字段 + (Z)V setter 与 ()Z getter
                 if (model.fields().size == 1 &&
                     model.fields()[0].fieldType().stringValue() == "Landroidx/compose/runtime/MutableState;"
                 ) {
@@ -80,6 +89,8 @@ object HostMiniPlayerScanner {
                     }
                 }
 
+                val ownerInvokes = invokesByOwner.getOrPut(owner) { mutableListOf() }
+
                 for (method in model.methods()) {
                     val mName = method.methodName().stringValue()
                     val mDesc = method.methodType().stringValue()
@@ -88,8 +99,11 @@ object HostMiniPlayerScanner {
                     var hasMiniPlayerMarker = false
                     var hasMiniControlMarker = false
                     var hasMiniMenuMarker = false
+                    var hasCoverItemMarker = false
                     var hasCollapseMarker = false
                     var hasExpandMarker = false
+                    var hasTrackInfoMarker = false
+                    var callsRowAnimatedVisibility = false
                     val calledMiniTargets = mutableListOf<Triple<String, String, String>>()
 
                     for (el in code) {
@@ -100,19 +114,31 @@ object HostMiniPlayerScanner {
                                 if (v.contains("MiniPlayer (MiniPlayerContent.kt")) hasMiniPlayerMarker = true
                                 if (v.contains("MiniPlayerControl (MiniPlayerControl.kt")) hasMiniControlMarker = true
                                 if (v.contains("MiniPlayerMenu (MiniPlayerMenu.kt")) hasMiniMenuMarker = true
+                                if (v.contains("MiniPlayerCoverItem (MiniPlayerCoverItem.kt")) hasCoverItemMarker = true
                                 if (v.contains("Collapse (MiniPlayerCoverItem.kt")) hasCollapseMarker = true
                                 if (v.contains("Expand (MiniPlayerCoverItem.kt")) hasExpandMarker = true
+                                if (v.contains("MiniPlayerTrackInfo (MiniPlayerCoverItem.kt")) hasTrackInfoMarker = true
                             }
                             is InvokeInstruction -> {
                                 val targetOwner = el.owner().asInternalName()
+                                val targetName = el.name().stringValue()
+                                val targetDesc = el.type().stringValue()
+                                if (targetOwner == ANIMATED_VISIBILITY_OWNER &&
+                                    targetName == "AnimatedVisibility" &&
+                                    targetDesc == ANIMATED_VISIBILITY_ROW_DESC
+                                ) {
+                                    callsRowAnimatedVisibility = true
+                                }
                                 if (targetOwner.startsWith(MINI_PACKAGE_PREFIX)) {
-                                    calledMiniTargets.add(
-                                        Triple(targetOwner, el.name().stringValue(), el.type().stringValue())
-                                    )
+                                    calledMiniTargets.add(Triple(targetOwner, targetName, targetDesc))
                                 }
                             }
                             else -> Unit
                         }
+                    }
+
+                    if (calledMiniTargets.isNotEmpty()) {
+                        ownerInvokes.addAll(calledMiniTargets)
                     }
 
                     if (hasMiniPlayerMarker) {
@@ -125,18 +151,26 @@ object HostMiniPlayerScanner {
                     if (hasMiniMenuMarker) {
                         menuInternal = owner
                     }
-                    if (hasCollapseMarker && mDesc == "(Lcom/xuncorp/pisces/PiscesMediaItem;ZLandroidx/compose/runtime/Composer;I)V") {
+                    // 兼容 SPW 1.20.x 与 1.21.x+：直接通过主入口 MiniPlayerCoverItem 定位底栏封面与文字容器类，
+                    // 不再强依赖 1.21.0 已重构移除的旧 Collapse 方法签名
+                    if (hasCoverItemMarker) {
                         coverItemInternal = owner
+                        if (callsRowAnimatedVisibility) {
+                            coverItemHasAnimatedVisibility = true
+                        }
+                    }
+                    if (hasCollapseMarker && mDesc == "(Lcom/xuncorp/pisces/PiscesMediaItem;ZLandroidx/compose/runtime/Composer;I)V") {
+                        if (coverItemInternal == null) coverItemInternal = owner
                         collapseMethod = mName
                     }
                     if (hasExpandMarker && mDesc == "(Lcom/xuncorp/pisces/PiscesMediaItem;Landroidx/compose/runtime/Composer;I)V") {
                         expandMethod = mName
                     }
-
-                    // 记录 MiniPlayer 内部所有调用，用于确定 HoverState 类与 MenuWrapper
-                    if (owner == miniPlayerInternal || hasMiniPlayerMarker) {
-                        miniPlayerInvokes.addAll(calledMiniTargets)
+                    if (hasTrackInfoMarker) {
+                        if (coverItemInternal == null) coverItemInternal = owner
+                        trackInfoMethod = mName
                     }
+
                     if (mDesc == "(Lkotlin/jvm/functions/Function0;Landroidx/compose/ui/Modifier;Landroidx/compose/runtime/Composer;II)V") {
                         for ((tOwner, _, _) in calledMiniTargets) {
                             wrapperCandidates.add(Triple(owner, mName, tOwner))
@@ -148,14 +182,18 @@ object HostMiniPlayerScanner {
 
         val mp = miniPlayerInternal ?: return null
         val cover = coverItemInternal ?: return null
-        val collapse = collapseMethod ?: return null
         val ctrl = controlInternal ?: return null
         val ctrlMethod = controlMethod ?: return null
+        // 至少需确认封面项含 RowScope.AnimatedVisibility 挂载点，或匹配到旧版 Collapse/新版 TrackInfo 结构
+        if (!coverItemHasAnimatedVisibility && collapseMethod == null && trackInfoMethod == null) {
+            return null
+        }
 
-        // 查找在 MiniPlayer 中被调用的悬停状态 setter：(Z)V
+        // 与 Zip 条目遍历顺序无关：统一在全包扫描完成后解析 MiniPlayer 调用的悬停状态 setter：(Z)V
         var hoverClass: String? = null
         var hoverMethod: String? = null
-        for ((tOwner, tName, tDesc) in miniPlayerInvokes) {
+        val mpInvokes = invokesByOwner[mp].orEmpty()
+        for ((tOwner, tName, tDesc) in mpInvokes) {
             if (tDesc == "(Z)V" && tOwner in hoverCandidates) {
                 hoverClass = tOwner
                 hoverMethod = tName
@@ -177,8 +215,9 @@ object HostMiniPlayerScanner {
         return MiniPlayerTargets(
             miniPlayerClass = mp.replace('/', '.'),
             coverItemClass = cover.replace('/', '.'),
-            collapseMethod = collapse,
+            collapseMethod = collapseMethod,
             expandMethod = expandMethod,
+            trackInfoMethod = trackInfoMethod,
             controlClass = ctrl.replace('/', '.'),
             controlMethod = ctrlMethod,
             menuWrapperClass = menuWrapperClass?.replace('/', '.'),
