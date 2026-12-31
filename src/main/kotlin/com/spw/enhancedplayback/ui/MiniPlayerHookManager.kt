@@ -9,29 +9,48 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.currentComposer
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.paint
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.painter.ColorPainter
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.SemanticsConfiguration
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.spw.enhancedplayback.compat.HostMiniPlayerScanner
 import com.spw.enhancedplayback.compat.MiniPlayerTargets
 import com.spw.enhancedplayback.config.ConfigStore
 import com.spw.enhancedplayback.config.LyricAnimationType
 import com.spw.enhancedplayback.config.MiniLyricsConfig
+import com.spw.enhancedplayback.config.PluginConfig
+import kotlinx.coroutines.delay
+import java.lang.ref.WeakReference
+import kotlin.math.roundToInt
 import com.spw.enhancedplayback.logger.LogLevel
 import com.spw.enhancedplayback.logger.PluginLogger
 import com.spw.enhancedplayback.lyrics.LyricLine
@@ -66,6 +85,123 @@ internal fun shouldWantMiniLyrics(
     hovered: Boolean,
     menuPopupOpen: Boolean
 ): Boolean = miniLyricsEnabled && !menuPopupOpen && !(restoreOnHover && hovered)
+
+/**
+ * 判断底栏控制按钮是否已就绪以让位给全宽迷你歌词：
+ * - 若宿主无需替换控制栏（hasOriginalControlMethod == false）-> 直接就绪；
+ * - 若控制栏当前未挂载（例如 SPW 1.21.0+ 非悬停态下宿主自动卸载了 MiniPlayerControl，
+ *   或在淡出中途被宿主提前卸载）-> 视为已隐藏就绪，杜绝 controlsFullyHidden 永久卡死在 false；
+ * - 若控制栏已挂载 -> 等待其淡出动画完成（controlsFullyHidden == true）再释放全宽，避免挤压裁切。
+ */
+internal fun isControlsReadyForMiniLyrics(
+    controlsSlotMounted: Boolean,
+    controlsFullyHidden: Boolean,
+    hasOriginalControlMethod: Boolean
+): Boolean = !hasOriginalControlMethod || !controlsSlotMounted || controlsFullyHidden
+
+/**
+ * 判断底栏文本区域是否应由插件接管并隐藏宿主原生同级 Column：
+ * - 在 Salt Player 1.21.0+（原生底栏内嵌原生迷你歌词）下，仅当插件「启用迷你歌词」开启时接管；
+ *   一旦用户关闭插件迷你歌词，立即释放接管并恢复原生 Column 与父 Row Modifier，使原生迷你歌词实时恢复显示；
+ * - 在 Salt Player 1.20.x（无原生迷你歌词）下，保持原有「滚动标题或迷你歌词任一开启即接管」行为。
+ */
+internal fun shouldTakeOverMiniPlayerTextArea(
+    miniLyricsEnabled: Boolean,
+    scrollingTitleEnabled: Boolean,
+    hostHasNativeMiniLyrics: Boolean
+): Boolean = if (hostHasNativeMiniLyrics) {
+    miniLyricsEnabled
+} else {
+    miniLyricsEnabled || scrollingTitleEnabled
+}
+
+/**
+ * 可测试、幂等的宿主 LayoutNode Modifier 抑制与恢复控制器：
+ * - 严格记录首次替换前的原始 Modifier，绝不将已隐藏的 Modifier 重复保存为原始值；
+ * - 支持多次开关切换、Compose 重组覆盖、窗口重建和组件销毁兜底恢复；
+ * - 仅在目标节点当前 Modifier 仍为插件施加的实例时执行恢复，避免误覆写宿主新状态。
+ */
+internal class NativeColumnSuppressionController<N : Any, M : Any>(
+    private val getModifier: (N) -> M?,
+    private val setModifier: (N, M) -> Unit,
+    private val makeClipped: (M) -> M,
+    private val makeHidden: (M) -> M
+) {
+    private var parentNode: N? = null
+    private var parentOriginal: M? = null
+    private var parentApplied: M? = null
+
+    private var siblingNode: N? = null
+    private var siblingOriginal: M? = null
+    private var siblingApplied: M? = null
+
+    val isSuppressed: Boolean
+        get() = siblingApplied != null
+
+    /**
+     * 幂等施加抑制：返回 true 表示本次实际修改了同级原生 Column（可用于日志采样）。
+     */
+    fun applySuppression(parent: N, sibling: N?): Boolean {
+        if (parentNode !== null && parentNode !== parent) {
+            restoreNode(parentNode, parentOriginal, parentApplied)
+            parentNode = null
+            parentOriginal = null
+            parentApplied = null
+        }
+        val currentParentMod = getModifier(parent)
+        if (currentParentMod != null && currentParentMod !== parentApplied) {
+            val clipped = makeClipped(currentParentMod)
+            parentNode = parent
+            parentOriginal = currentParentMod
+            parentApplied = clipped
+            setModifier(parent, clipped)
+        }
+
+        if (sibling == null) return false
+        if (siblingNode !== null && siblingNode !== sibling) {
+            restoreNode(siblingNode, siblingOriginal, siblingApplied)
+            siblingNode = null
+            siblingOriginal = null
+            siblingApplied = null
+        }
+        val currentSibMod = getModifier(sibling) ?: return false
+        if (currentSibMod === siblingApplied) {
+            return false
+        }
+        val hidden = makeHidden(currentSibMod)
+        siblingNode = sibling
+        siblingOriginal = currentSibMod
+        siblingApplied = hidden
+        setModifier(sibling, hidden)
+        return true
+    }
+
+    /**
+     * 幂等恢复父 Row 与同级原生 Column 的原始 Modifier：返回 true 表示本次实际恢复了同级原生 Column。
+     */
+    fun restoreAll(): Boolean {
+        val restoredSibling = restoreNode(siblingNode, siblingOriginal, siblingApplied)
+        siblingNode = null
+        siblingOriginal = null
+        siblingApplied = null
+
+        restoreNode(parentNode, parentOriginal, parentApplied)
+        parentNode = null
+        parentOriginal = null
+        parentApplied = null
+        return restoredSibling
+    }
+
+    private fun restoreNode(node: N?, original: M?, applied: M?): Boolean {
+        if (node == null || original == null || applied == null) return false
+        val current = getModifier(node)
+        if (current === applied) {
+            setModifier(node, original)
+            return true
+        }
+        return false
+    }
+}
 
 /**
  * 仅追踪在 MiniPlayerMenu 组合期间读取过的 PopupState（WeakHashMap 自动防内存泄漏）：
@@ -125,6 +261,7 @@ class MiniPlayerHookManager(
     private val handles = mutableListOf<HookHandle>()
     private val isBarHovered = MutableStateFlow(false)
     private val isMenuPopupOpen = MutableStateFlow(false)
+    private val controlsSlotMounted = MutableStateFlow(false)
     private val controlsFullyHidden = MutableStateFlow(false)
     private val lyricsStillVisible = MutableStateFlow(false)
     private val animationPreviewNonce = MutableStateFlow(0)
@@ -138,6 +275,8 @@ class MiniPlayerHookManager(
     private var lastCollapsedBarState: Boolean? = null
     @Volatile
     private var lastAnimationSignature: String? = null
+    @Volatile
+    private var activeTitleOverlayRestorer: (() -> Unit)? = null
 
     private val worker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "spw-enhanced-ui-hooks").apply { isDaemon = true }
@@ -385,18 +524,53 @@ class MiniPlayerHookManager(
     @Composable
     private fun EnhancedMiniPlayerTextArea() {
         val cfg by configStore.config.collectAsState()
-        if (!cfg.scrollingTitle.enabled && !cfg.miniLyrics.enabled) return
+        val hostHasNativeMiniLyrics = targets?.trackInfoMethod != null
+        val shouldTakeOver = shouldTakeOverMiniPlayerTextArea(
+            miniLyricsEnabled = cfg.miniLyrics.enabled,
+            scrollingTitleEnabled = cfg.scrollingTitle.enabled,
+            hostHasNativeMiniLyrics = hostHasNativeMiniLyrics
+        )
+
+        // 幂等 Modifier 抑制与恢复控制器（提升在开关判断之前，确保动态关闭开关时立即恢复原生 Column）
+        val suppressionController = remember { createNodeSuppressionController() }
+        DisposableEffect(shouldTakeOver) {
+            if (!shouldTakeOver) {
+                lyricsStillVisible.value = false
+                if (suppressionController.restoreAll()) {
+                    logger.info(TAG, "插件增强迷你歌词已关闭，已立即恢复宿主原生底栏与原生迷你歌词区域。")
+                }
+            }
+            onDispose {
+                if (shouldTakeOver) {
+                    lyricsStillVisible.value = false
+                    resetHoverState("text_area_release")
+                    if (suppressionController.restoreAll()) {
+                        logger.info(TAG, "底栏增强文本区已卸载，已恢复宿主原生底栏 Modifier。")
+                    }
+                }
+            }
+        }
+
+        if (!shouldTakeOver) {
+            if (shouldEnableNativeTitleOverlay(
+                    miniLyricsEnabled = cfg.miniLyrics.enabled,
+                    scrollingTitleEnabled = cfg.scrollingTitle.enabled,
+                    hostHasNativeMiniLyrics = hostHasNativeMiniLyrics
+                )
+            ) {
+                NativeTitleMarqueeOverlay(cfg = cfg)
+            }
+            return
+        }
 
         val track by playbackHub.currentTrack.collectAsState()
         val lyricsState by lyricsCoordinator.state.collectAsState()
         val hovered by isBarHovered.collectAsState()
         val menuPopupOpen by isMenuPopupOpen.collectAsState()
+        val controlsMounted by controlsSlotMounted.collectAsState()
         val controlsHidden by controlsFullyHidden.collectAsState()
         val previewNonce by animationPreviewNonce.collectAsState()
 
-        // 保存真实父 Row 与原宿主同级 Column 的原始/已应用 Modifier，退出时自动恢复
-        val clippedParentRef = remember { arrayOfNulls<Any>(3) }
-        val hiddenSiblingRef = remember { arrayOfNulls<Any>(3) }
         val lastLyricsSnapshotRef = remember { arrayOfNulls<MiniLyricsSlotSnapshot>(1) }
         // 将原文与翻译两行的滚动进度及打字机已播记录提升至稳定父组件，
         // 防止悬停超过 150ms 歌词分支卸载后滚动进度丢失或返回歌词时误重播 TYPEWRITER
@@ -404,14 +578,6 @@ class MiniPlayerHookManager(
         val secondaryLyricProgress = remember { MarqueeProgressMemory() }
         val primaryTypewriterMemory = remember { TypewriterPlayedMemory() }
         val secondaryTypewriterMemory = remember { TypewriterPlayedMemory() }
-        DisposableEffect(Unit) {
-            onDispose {
-                lyricsStillVisible.value = false
-                resetHoverState("text_area_dispose")
-                restoreNodeModifier(hiddenSiblingRef)
-                restoreNodeModifier(clippedParentRef)
-            }
-        }
 
         val songIdentity = remember(track.stableKey, track.title, track.artist) {
             SongIdentityState.fromTrack(track)
@@ -429,7 +595,11 @@ class MiniPlayerHookManager(
             hovered = hovered,
             menuPopupOpen = menuPopupOpen
         )
-        val controlsReadyForLyrics = controlsHidden || originalControlMethod == null
+        val controlsReadyForLyrics = isControlsReadyForMiniLyrics(
+            controlsSlotMounted = controlsMounted,
+            controlsFullyHidden = controlsHidden,
+            hasOriginalControlMethod = originalControlMethod != null
+        )
         val liveLyricsSnapshot = resolveMiniLyricsSlots(
             song = songIdentity,
             lyricsState = lyricsState,
@@ -497,15 +667,24 @@ class MiniPlayerHookManager(
             previewNonce = if (isLyricsLayerActive) 0 else previewNonce
         )
 
-        // 采样 DEBUG 追踪：记录双向两段式切换状态与局部槽位内容
+        // 采样追踪：仅在迷你歌词开关、控制栏挂载/隐藏或渲染模式发生变化时记录一次状态同步
         val activeMode = if (isLyricsLayerActive && activeLyricsSnapshot != null) MiniBarMode.MINI_LYRICS else MiniBarMode.TITLE
+        logger.logSampled(
+            sampleKey = "sync:${cfg.miniLyrics.enabled}:$wantMiniLyrics:$controlsMounted:$controlsHidden:$hasRenderableLyrics:$activeMode",
+            minIntervalMs = 1000L,
+            level = LogLevel.INFO,
+            tag = TAG,
+            message = "迷你歌词状态同步: enabled=${cfg.miniLyrics.enabled}, want=$wantMiniLyrics, " +
+                "controlsMounted=$controlsMounted, controlsHidden=$controlsHidden, controlsReady=$controlsReadyForLyrics, " +
+                "hasLyrics=$hasRenderableLyrics, mode=$activeMode"
+        )
         logger.logSampled(
             sampleKey = "render:${activeLyricsSnapshot?.primary?.contentKey ?: titleSnapshot.contentKey}:$activeMode",
             minIntervalMs = 2000L,
             level = LogLevel.DEBUG,
             tag = TAG,
             message = "底栏渲染追踪: mode=$activeMode, anim=${cfg.miniLyrics.animationType.value}/${cfg.miniLyrics.animationDurationMs}ms, " +
-                "hovered=$hovered, lyricsActive=$isLyricsLayerActive, controlsHidden=$controlsHidden, " +
+                "hovered=$hovered, lyricsActive=$isLyricsLayerActive, controlsMounted=$controlsMounted, controlsHidden=$controlsHidden, " +
                 "primary='${activeLyricsSnapshot?.primary?.text ?: titleSnapshot.primaryText}', " +
                 "secondary='${activeLyricsSnapshot?.secondary?.text ?: titleSnapshot.secondaryText}'"
         )
@@ -528,8 +707,7 @@ class MiniPlayerHookManager(
                 .onGloballyPositioned { coords ->
                     suppressOriginalSiblingColumn(
                         coords = coords,
-                        clippedParentRef = clippedParentRef,
-                        hiddenSiblingRef = hiddenSiblingRef,
+                        controller = suppressionController,
                         logger = logger
                     )
                 },
@@ -761,6 +939,13 @@ class MiniPlayerHookManager(
 
     @Composable
     private fun EnhancedMiniPlayerControlsSlot(call: UiHookCall) {
+        DisposableEffect(Unit) {
+            controlsSlotMounted.value = true
+            onDispose {
+                controlsSlotMounted.value = false
+                controlsFullyHidden.value = true
+            }
+        }
         val cfg by configStore.config.collectAsState()
         val hovered by isBarHovered.collectAsState()
         val menuPopupOpen by isMenuPopupOpen.collectAsState()
@@ -834,7 +1019,154 @@ class MiniPlayerHookManager(
         }
     }
 
+    /**
+     * SPW 1.21.0+ Combo B（关闭增强迷你歌词 + 开启歌曲名称自动滚动）专用零占位标题跑马灯覆盖层：
+     * 仅透明隐藏原生 title LayoutNode 并以 Layout(0, 0) 在原位绘制 MarqueeText，
+     * 100% 保留宿主原生歌词、原生歌手、悬停提示与底栏原始布局。
+     */
+    @Composable
+    private fun NativeTitleMarqueeOverlay(cfg: PluginConfig) {
+        val track by playbackHub.currentTrack.collectAsState()
+        val probeCoordsRef = remember { arrayOfNulls<WeakReference<LayoutCoordinates>>(1) }
+        val coordinator = remember { TitleMarqueeOverlayCoordinator(createTitleSuppressionController()) }
+        var renderState by remember { mutableStateOf(coordinator.currentState) }
+
+        fun syncNow() {
+            if (!active.get()) return
+            val coords = probeCoordsRef[0]?.get()
+            if (coords == null || !coords.isAttached) return
+            val probeNode = resolveLayoutNode(coords)
+            val parentRowNode = resolveLayoutNode(coords.parentLayoutCoordinates) ?: return
+            val loc = locateNativeTitleOverlayInfo(parentRowNode, probeNode, coords)
+            val effectiveTitle = loc.titleSemanticsText?.takeIf { it.isNotBlank() } ?: track.title
+            val prev = coordinator.currentState
+            val next = runCatching {
+                coordinator.evaluate(
+                    miniLyricsEnabled = cfg.miniLyrics.enabled,
+                    scrollingTitleEnabled = cfg.scrollingTitle.enabled,
+                    hostHasNativeMiniLyrics = targets?.trackInfoMethod != null,
+                    isCollapsedBar = lastCollapsedBarState != false,
+                    inferredExpanded = loc.inferredExpanded,
+                    titleNode = loc.titleNode,
+                    titleCandidateCount = loc.titleCandidates,
+                    titleText = effectiveTitle,
+                    trackKey = track.stableKey.ifBlank { "${track.title}|${track.artist}" },
+                    geometry = loc.geometry,
+                    titleMeasuredWidthPx = loc.titleMeasuredWidthPx
+                )
+            }.getOrElse { err ->
+                logger.logSampled("title_overlay_err", 10_000L, LogLevel.WARN, TAG, "标题跑马灯覆盖层同步异常: ${err.message}")
+                coordinator.restore("eval_exception")
+            }
+            if (next != prev) {
+                if (prev.phase != next.phase) {
+                    logger.logSampled(
+                        "title_overlay_phase",
+                        2000L,
+                        LogLevel.DEBUG,
+                        TAG,
+                        "标题跑马灯覆盖层状态变更: ${prev.phase} -> ${next.phase} (geom=${next.geometry}, detail=${next.detail})"
+                    )
+                }
+                renderState = next
+            }
+        }
+
+        DisposableEffect(Unit) {
+            val restorer: () -> Unit = {
+                coordinator.restore("hooks_uninstalled")
+            }
+            activeTitleOverlayRestorer = restorer
+            onDispose {
+                if (activeTitleOverlayRestorer === restorer) {
+                    activeTitleOverlayRestorer = null
+                }
+                probeCoordsRef[0] = null
+                val restored = coordinator.restore("overlay_disposed")
+                logger.logSampled("title_overlay_dispose", 2000L, LogLevel.DEBUG, TAG, "标题跑马灯覆盖层已卸载并恢复原生标题: ${restored.detail}")
+            }
+        }
+
+        LaunchedEffect(track.stableKey, track.title, cfg.scrollingTitle.enabled, cfg.miniLyrics.enabled) {
+            syncNow()
+            delay(32L)
+            syncNow()
+        }
+
+        // 轻量守护轮询：仅在宿主节点或坐标实际变化时更新 Compose State，稳态零重组
+        LaunchedEffect(Unit) {
+            while (active.get()) {
+                delay(120L)
+                syncNow()
+            }
+        }
+
+        SideEffect {
+            syncNow()
+        }
+
+        val nativeTitleFontSize = SaltTheme.textStyles.main.fontSize * 1.1f
+        val textColor = SaltTheme.colors.text
+        val mainStyle = SaltTheme.textStyles.main
+        val scrollCfg = cfg.scrollingTitle
+
+        Layout(
+            modifier = Modifier
+                .size(0.dp)
+                .onGloballyPositioned { coords ->
+                    probeCoordsRef[0] = WeakReference(coords)
+                    syncNow()
+                },
+            content = {
+                val state = renderState
+                if (state.phase == TitleOverlayPhase.ACTIVE && state.geometry != null && state.titleText.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds(),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        MarqueeText(
+                            text = state.titleText,
+                            resetKey = state.resetKey,
+                            enabled = true,
+                            paused = false,
+                            speedDpPerSec = scrollCfg.speedDpPerSec,
+                            startPauseMs = scrollCfg.startPauseMs,
+                            endPauseMs = scrollCfg.endPauseMs,
+                            onlyWhenOverflow = scrollCfg.onlyWhenOverflow,
+                            color = textColor,
+                            style = mainStyle,
+                            fontSize = nativeTitleFontSize,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+        ) { measurables, _ ->
+            val state = renderState
+            val geom = state.geometry
+            val placeable = if (
+                measurables.isNotEmpty() &&
+                state.phase == TitleOverlayPhase.ACTIVE &&
+                geom != null &&
+                geom.isValid
+            ) {
+                measurables.first().measure(Constraints.fixed(geom.widthPx, geom.heightPx))
+            } else {
+                null
+            }
+            layout(0, 0) {
+                if (placeable != null && geom != null) {
+                    placeable.placeRelative(geom.offsetX, geom.offsetY)
+                }
+            }
+        }
+    }
+
     private fun uninstallHooksLocked() {
+        runCatching { activeTitleOverlayRestorer?.invoke() }
+        activeTitleOverlayRestorer = null
         hoverExitTask?.cancel(false)
         hoverExitTask = null
         val snapshot = handles.asReversed().toList()
@@ -847,6 +1179,7 @@ class MiniPlayerHookManager(
         menuPopupTracker.clear()
         isBarHovered.value = false
         isMenuPopupOpen.value = false
+        controlsSlotMounted.value = false
         controlsFullyHidden.value = false
         lyricsStillVisible.value = false
     }
@@ -899,6 +1232,183 @@ class MiniPlayerHookManager(
             }.getOrNull()
         }
 
+        private val getChildrenInfoMethod: Method? by lazy {
+            runCatching { layoutNodeClass?.getMethod("getChildrenInfo") }.getOrNull()
+        }
+
+        private val getSemanticsMethod: Method? by lazy {
+            runCatching { layoutNodeClass?.getMethod("getSemanticsConfiguration") }.getOrNull()
+        }
+
+        private val isAttachedMethod: Method? by lazy {
+            runCatching { layoutNodeClass?.getMethod("isAttached") }.getOrNull()
+        }
+
+        private val isDeactivatedMethod: Method? by lazy {
+            runCatching { layoutNodeClass?.getMethod("isDeactivated") }.getOrNull()
+        }
+
+        private object NativeTitleHiddenMarker : Modifier.Element
+
+        private val fillMaxWidthPrototype: Modifier by lazy { Modifier.fillMaxWidth() }
+        private val paintModifierClass: Class<*> by lazy { Modifier.paint(ColorPainter(Color.Black)).javaClass }
+        private val clockRegex = Regex("""\d+(?::\d{2})+""")
+
+        private data class NativeTitleOverlayInfo(
+            val titleNode: Any?,
+            val titleCandidates: Int,
+            val titleSemanticsText: String?,
+            val geometry: TitleOverlayGeometry?,
+            val titleMeasuredWidthPx: Int,
+            val inferredExpanded: Boolean?
+        )
+
+        private fun createTitleSuppressionController(): NativeTitleSuppressionController<Any, Modifier> {
+            return NativeTitleSuppressionController(
+                isAttached = { node ->
+                    (node as? LayoutInfo)?.isAttached
+                        ?: (runCatching { isAttachedMethod?.invoke(node) as? Boolean }.getOrNull() == true)
+                },
+                isDeactivated = { node ->
+                    (node as? LayoutInfo)?.isDeactivated
+                        ?: (runCatching { isDeactivatedMethod?.invoke(node) as? Boolean }.getOrNull() == true)
+                },
+                getModifier = { node ->
+                    runCatching { getModifierMethod?.invoke(node) as? Modifier }.getOrNull()
+                },
+                setModifier = { node, modifier ->
+                    runCatching { setModifierMethod?.invoke(node, modifier) }
+                },
+                isPluginTagged = { modifier -> modifier.any { it === NativeTitleHiddenMarker } },
+                makeHidden = { orig -> wrapTitleModifierHidden(orig, NativeTitleHiddenMarker) }
+            )
+        }
+
+        private fun isLayoutNodeActive(node: Any): Boolean {
+            val info = node as? LayoutInfo ?: return false
+            return info.isAttached && !info.isDeactivated
+        }
+
+        private fun getNodeChildrenInfo(node: Any): List<Any> {
+            return runCatching {
+                val list = (getChildrenInfoMethod?.invoke(node) as? List<*>)
+                    ?: (getChildrenMethod?.invoke(node) as? List<*>)
+                list?.filterNotNull().orEmpty()
+            }.getOrDefault(emptyList())
+        }
+
+        private fun getNodeSemanticsText(node: Any): String? {
+            return runCatching {
+                (getSemanticsMethod?.invoke(node) as? SemanticsConfiguration)
+                    ?.getOrNull(SemanticsProperties.Text)
+                    ?.singleOrNull()
+                    ?.text
+            }.getOrNull()
+        }
+
+        private fun nodeHasFillMaxWidth(node: Any): Boolean {
+            return runCatching {
+                (getModifierMethod?.invoke(node) as? Modifier)?.any { it == fillMaxWidthPrototype } == true
+            }.getOrDefault(false)
+        }
+
+        private fun nodeHasPaint(node: Any): Boolean {
+            return runCatching {
+                (getModifierMethod?.invoke(node) as? Modifier)?.any { paintModifierClass.isInstance(it) } == true
+            }.getOrDefault(false)
+        }
+
+        private fun isTimeRowNode(node: Any): Boolean {
+            val labels = getNodeChildrenInfo(node).mapNotNull { getNodeSemanticsText(it) }
+            if (labels.isEmpty()) return false
+            return labels.count { it == "/" } == 1 &&
+                labels.count { clockRegex.matches(it) } == 2 &&
+                labels.all { it == "/" || clockRegex.matches(it) }
+        }
+
+        private fun locateNativeTitleOverlayInfo(
+            parentRow: Any,
+            probeNode: Any?,
+            probeCoords: LayoutCoordinates
+        ): NativeTitleOverlayInfo {
+            val rowChildren = getNodeChildrenInfo(parentRow).filter { it !== probeNode }
+            val trackCols = mutableListOf<Any>()
+
+            fun findTrackCols(node: Any) {
+                val kids = getNodeChildrenInfo(node).filter { isLayoutNodeActive(it) }
+                if (kids.any { !getNodeSemanticsText(it).isNullOrEmpty() }) {
+                    if (nodeHasFillMaxWidth(node) && kids.any { nodeHasFillMaxWidth(it) && getNodeChildrenInfo(it).isNotEmpty() }) {
+                        trackCols += node
+                    }
+                    return
+                }
+                kids.forEach(::findTrackCols)
+            }
+
+            for (child in rowChildren) {
+                if (nodeHasFillMaxWidth(child) || getNodeChildrenInfo(child).any { nodeHasFillMaxWidth(it) }) {
+                    findTrackCols(child)
+                }
+            }
+
+            val trackCol = trackCols.singleOrNull()
+                ?: return NativeTitleOverlayInfo(null, 0, null, null, 0, null)
+
+            val items = getNodeChildrenInfo(trackCol).filter { isLayoutNodeActive(it) }
+            val titleCandidates = items.filter { !getNodeSemanticsText(it).isNullOrEmpty() }
+            val titleNode = titleCandidates.singleOrNull()
+
+            val slots = items.filter { nodeHasFillMaxWidth(it) && getNodeSemanticsText(it).isNullOrEmpty() }
+                .flatMap { getNodeChildrenInfo(it) }
+                .filter { isLayoutNodeActive(it) }
+            val slotContents = slots.flatMap { getNodeChildrenInfo(it) }.filter { isLayoutNodeActive(it) }
+
+            val hasTime = slotContents.any { isTimeRowNode(it) }
+            val hasArtist = slotContents.any { !getNodeSemanticsText(it).isNullOrEmpty() && !isTimeRowNode(it) }
+            val hasLyrics = slotContents.any {
+                nodeHasFillMaxWidth(it) && getNodeSemanticsText(it).isNullOrEmpty() && getNodeChildrenInfo(it).isNotEmpty()
+            }
+            val hasHints = slotContents.any { cand ->
+                val parts = getNodeChildrenInfo(cand)
+                !nodeHasFillMaxWidth(cand) && parts.any { nodeHasPaint(it) } && parts.any { !getNodeSemanticsText(it).isNullOrEmpty() }
+            }
+
+            val inferredExpanded = when {
+                hasTime && !hasLyrics -> true
+                !hasTime && (hasArtist || hasLyrics || hasHints) -> false
+                else -> null
+            }
+
+            val trackColCoords = (trackCol as? LayoutInfo)?.coordinates
+            val titleCoords = (titleNode as? LayoutInfo)?.coordinates
+            var geom: TitleOverlayGeometry? = null
+            var titleW = 0
+            if (trackColCoords != null && trackColCoords.isAttached &&
+                titleCoords != null && titleCoords.isAttached &&
+                probeCoords.isAttached
+            ) {
+                runCatching {
+                    val rel = probeCoords.localPositionOf(titleCoords, Offset.Zero)
+                    titleW = titleCoords.size.width
+                    geom = TitleOverlayGeometry(
+                        offsetX = rel.x.roundToInt(),
+                        offsetY = rel.y.roundToInt(),
+                        widthPx = trackColCoords.size.width,
+                        heightPx = titleCoords.size.height
+                    )
+                }
+            }
+
+            return NativeTitleOverlayInfo(
+                titleNode = titleNode,
+                titleCandidates = titleCandidates.size,
+                titleSemanticsText = titleNode?.let { getNodeSemanticsText(it) },
+                geometry = geom,
+                titleMeasuredWidthPx = titleW,
+                inferredExpanded = inferredExpanded
+            )
+        }
+
         private fun resolveLayoutNode(coords: LayoutCoordinates?): Any? {
             coords ?: return null
             val coordClass = nodeCoordinatorClass ?: return null
@@ -906,74 +1416,46 @@ class MiniPlayerHookManager(
             return runCatching { getLayoutNodeMethod?.invoke(coords) }.getOrNull()
         }
 
-        /**
-         * 通过已布局完成的真实 LayoutCoordinates 定位 MiniPlayerCoverItem 外层 Row 及其同级原生 Column：
-         * 1. 为真实父 Row 附加 clipToBounds()；
-         * 2. 将紧随本插件 Box 之后的同级原生 Column 置为 alpha = 0f，彻底杜绝其首字形（背/林、N/周）绘制残留。
-         */
+        private fun createNodeSuppressionController(): NativeColumnSuppressionController<Any, Modifier> {
+            return NativeColumnSuppressionController(
+                getModifier = { node ->
+                    runCatching { getModifierMethod?.invoke(node) as? Modifier }.getOrNull()
+                },
+                setModifier = { node, modifier ->
+                    runCatching { setModifierMethod?.invoke(node, modifier) }
+                },
+                makeClipped = { it.clipToBounds() },
+                makeHidden = { it.graphicsLayer { alpha = 0f } }
+            )
+        }
+
         private fun suppressOriginalSiblingColumn(
             coords: LayoutCoordinates,
-            clippedParentRef: Array<Any?>,
-            hiddenSiblingRef: Array<Any?>,
+            controller: NativeColumnSuppressionController<Any, Modifier>,
             logger: PluginLogger
         ) {
-            val getter = getModifierMethod ?: return
-            val setter = setModifierMethod ?: return
             val thisNode = resolveLayoutNode(coords) ?: return
             val parentCoords = coords.parentLayoutCoordinates ?: return
             val parentNode = resolveLayoutNode(parentCoords) ?: return
 
             runCatching {
-                val parentMod = getter.invoke(parentNode) as? Modifier
-                if (parentMod != null && parentMod !== clippedParentRef[2]) {
-                    val clipped = parentMod.clipToBounds()
-                    clippedParentRef[0] = parentNode
-                    clippedParentRef[1] = parentMod
-                    clippedParentRef[2] = clipped
-                    setter.invoke(parentNode, clipped)
-                }
-
                 val children = getChildrenMethod?.invoke(parentNode) as? List<*> ?: return
                 val myIdx = children.indexOf(thisNode)
-                if (myIdx >= 0 && myIdx + 1 < children.size) {
-                    val sibling = children[myIdx + 1] ?: return
-                    val sibMod = getter.invoke(sibling) as? Modifier ?: return
-                    if (sibMod !== hiddenSiblingRef[2]) {
-                        val hidden = sibMod.graphicsLayer { alpha = 0f }
-                        hiddenSiblingRef[0] = sibling
-                        hiddenSiblingRef[1] = sibMod
-                        hiddenSiblingRef[2] = hidden
-                        setter.invoke(sibling, hidden)
-                        logger.logSampled(
-                            "sibling_suppressed",
-                            5000L,
-                            LogLevel.INFO,
-                            TAG,
-                            "已定位真实父 Row (size=${parentCoords.size}, myBoxSize=${coords.size}) " +
-                                "并隐藏同级原生 Column (index=${myIdx + 1}/${children.size})，消除重复文字绘制。"
-                        )
-                    }
+                val sibling = if (myIdx >= 0 && myIdx + 1 < children.size) children[myIdx + 1] else null
+                val appliedNow = controller.applySuppression(parentNode, sibling)
+                if (appliedNow) {
+                    logger.logSampled(
+                        "sibling_suppressed",
+                        5000L,
+                        LogLevel.INFO,
+                        TAG,
+                        "已定位真实父 Row (size=${parentCoords.size}, myBoxSize=${coords.size}) " +
+                            "并隐藏同级原生 Column (index=${myIdx + 1}/${children.size})，消除重复文字绘制。"
+                    )
                 }
             }.onFailure {
                 logger.logSampled("sibling_err", 10_000L, LogLevel.WARN, TAG, "同级原生 Column 抑制失败: ${it.message}")
             }
-        }
-
-        private fun restoreNodeModifier(ref: Array<Any?>) {
-            val node = ref[0] ?: return
-            val orig = ref[1] as? Modifier ?: return
-            val applied = ref[2] as? Modifier
-            val getter = getModifierMethod ?: return
-            val setter = setModifierMethod ?: return
-            runCatching {
-                val current = getter.invoke(node) as? Modifier
-                if (current === applied) {
-                    setter.invoke(node, orig)
-                }
-            }
-            ref[0] = null
-            ref[1] = null
-            ref[2] = null
         }
     }
 }

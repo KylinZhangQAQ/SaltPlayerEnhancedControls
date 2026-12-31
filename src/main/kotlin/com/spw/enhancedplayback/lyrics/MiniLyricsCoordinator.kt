@@ -58,6 +58,19 @@ class MiniLyricsCoordinator(
         }, 120L, 160L, TimeUnit.MILLISECONDS)
     }
 
+    /**
+     * 配置变化时立即异步刷新一次歌词快照，避免从关闭切换为开启迷你歌词时等待 160ms 轮询周期。
+     */
+    fun onConfigChanged() {
+        if (configProvider().enabled) {
+            ticker.execute {
+                runCatching { tick() }.onFailure {
+                    logger.logSampled("tick_cfg_err", 10_000L, LogLevel.ERROR, TAG, "配置变更触发歌词刷新异常: ${it.message}")
+                }
+            }
+        }
+    }
+
     fun tick() = synchronized(lock) {
         if (!configProvider().enabled) return@synchronized
 

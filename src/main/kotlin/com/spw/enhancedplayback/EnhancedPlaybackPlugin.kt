@@ -124,6 +124,7 @@ class EnhancedPlaybackPlugin(
                         "anim=${updated.miniLyrics.animationType.value}/${updated.miniLyrics.animationDurationMs}ms, " +
                         "logLevel=${updated.logLevel}"
                 )
+                lyricsCoordinator.onConfigChanged()
                 hookManager.onConfigChanged()
             }
         }
