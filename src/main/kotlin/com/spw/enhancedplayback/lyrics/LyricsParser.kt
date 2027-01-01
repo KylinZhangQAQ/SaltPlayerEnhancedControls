@@ -140,7 +140,9 @@ object LyricsParser {
                 }
 
                 val text = mainBuilder.toString().replace(Regex("\\s+"), " ").trim()
-                if (!isEmptyPlaceholder(text)) {
+                // 翻译/音译的角色由 TTML 显式声明，即使该段只有译文或罗马音也应保留，
+                // 否则预览与主歌词都会丢失这些仍然可用的内容。纯占位且无辅助轨的段落仍跳过。
+                if (!isEmptyPlaceholder(text) || translation != null || transliteration != null) {
                     result.add(
                         LyricLine(
                             startMs = startMs,

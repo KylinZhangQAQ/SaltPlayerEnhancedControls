@@ -23,7 +23,10 @@ data class MiniPlayerTargets(
     val menuWrapperClass: String?,
     val menuWrapperMethod: String?,
     val hoverStateClass: String?,
-    val hoverSetterMethod: String?
+    val hoverSetterMethod: String?,
+    val timeHoverOwnerClass: String? = null,
+    val timeHoverMethod: String? = null,
+    val timeHoverModelClass: String? = null
 )
 
 /**
@@ -34,6 +37,8 @@ object HostMiniPlayerScanner {
     private const val MINI_PACKAGE_PREFIX = "com/xuncorp/voxzen/ui/player/mini/"
     private const val ANCHOR_CLASS_NAME = "com.xuncorp.voxzen.ui.player.mini.MiniPlayerLayoutScope"
     private const val ANIMATED_VISIBILITY_OWNER = "androidx/compose/animation/AnimatedVisibilityKt"
+    private val TIME_HOVER_DESCRIPTOR =
+        Regex("""^\(L(com/xuncorp/voxzen/ui/player/mini/[^;]+);Landroidx/compose/runtime/Composer;I\)V$""")
     private const val ANIMATED_VISIBILITY_ROW_DESC =
         "(Landroidx/compose/foundation/layout/RowScope;ZLandroidx/compose/ui/Modifier;" +
             "Landroidx/compose/animation/EnterTransition;Landroidx/compose/animation/ExitTransition;" +
@@ -62,6 +67,9 @@ object HostMiniPlayerScanner {
         var controlInternal: String? = null
         var controlMethod: String? = null
         var menuInternal: String? = null
+        var timeHoverOwnerInternal: String? = null
+        var timeHoverMethodName: String? = null
+        var timeHoverModelInternal: String? = null
 
         val invokesByOwner = mutableMapOf<String, MutableList<Triple<String, String, String>>>()
         val wrapperCandidates = mutableListOf<Triple<String, String, String>>() // owner, method, targetOwner
@@ -103,6 +111,7 @@ object HostMiniPlayerScanner {
                     var hasCollapseMarker = false
                     var hasExpandMarker = false
                     var hasTrackInfoMarker = false
+                    var hasTimeHoverMarker = false
                     var callsRowAnimatedVisibility = false
                     val calledMiniTargets = mutableListOf<Triple<String, String, String>>()
 
@@ -118,6 +127,7 @@ object HostMiniPlayerScanner {
                                 if (v.contains("Collapse (MiniPlayerCoverItem.kt")) hasCollapseMarker = true
                                 if (v.contains("Expand (MiniPlayerCoverItem.kt")) hasExpandMarker = true
                                 if (v.contains("MiniPlayerTrackInfo (MiniPlayerCoverItem.kt")) hasTrackInfoMarker = true
+                                if (v.contains("MiniTimeHoverPopup (MiniTime.kt")) hasTimeHoverMarker = true
                             }
                             is InvokeInstruction -> {
                                 val targetOwner = el.owner().asInternalName()
@@ -169,6 +179,15 @@ object HostMiniPlayerScanner {
                     if (hasTrackInfoMarker) {
                         if (coverItemInternal == null) coverItemInternal = owner
                         trackInfoMethod = mName
+                    }
+                    // SPW 1.21.0：原生进度条悬停模型只通过唯一的 MiniTimeHoverPopup(model, Composer, changed)
+                    // 向 UI 暴露目标毫秒时间与锚点。只记录该无默认参数的调用目标，供预览替换原生时间提示。
+                    if (hasTimeHoverMarker) {
+                        TIME_HOVER_DESCRIPTOR.matchEntire(mDesc)?.let { match ->
+                            timeHoverOwnerInternal = owner
+                            timeHoverMethodName = mName
+                            timeHoverModelInternal = match.groupValues[1]
+                        }
                     }
 
                     if (mDesc == "(Lkotlin/jvm/functions/Function0;Landroidx/compose/ui/Modifier;Landroidx/compose/runtime/Composer;II)V") {
@@ -223,7 +242,10 @@ object HostMiniPlayerScanner {
             menuWrapperClass = menuWrapperClass?.replace('/', '.'),
             menuWrapperMethod = menuWrapperMethod,
             hoverStateClass = hoverClass?.replace('/', '.'),
-            hoverSetterMethod = hoverMethod
+            hoverSetterMethod = hoverMethod,
+            timeHoverOwnerClass = timeHoverOwnerInternal?.replace('/', '.'),
+            timeHoverMethod = timeHoverMethodName,
+            timeHoverModelClass = timeHoverModelInternal?.replace('/', '.')
         )
     }
 }

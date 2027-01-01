@@ -111,17 +111,24 @@
           "default_value": true
         },
         {
+          "key": "mini_lyrics.seekbar_preview_enabled",
+          "type": "switch",
+          "title": "进度条歌词预览",
+          "summary": "把鼠标移到进度条上，就能预览所指位置的歌词和播放时间。翻译、罗马音跟随各自的显示设置，点击或拖动进度条仍按原方式操作。",
+          "default_value": true
+        },
+        {
           "key": "mini_lyrics.show_translation",
           "type": "switch",
           "title": "显示翻译",
-          "summary": "当歌词包含翻译时在第二行显示翻译",
+          "summary": "当歌词提供翻译时，在对应歌词下方同步显示",
           "default_value": true
         },
         {
           "key": "mini_lyrics.show_transliteration",
           "type": "switch",
-          "title": "显示音译",
-          "summary": "当歌词包含罗马音或音译时同步展示",
+          "title": "显示罗马音",
+          "summary": "控制本插件是否显示罗马音、音译及 AMLL 已生成的辅助注音；使用 AMLL into SPW 时还同时遵循其“显示音译”总开关与日语注音方式，关闭总开关不会影响原文和翻译。",
           "default_value": false
         },
         {

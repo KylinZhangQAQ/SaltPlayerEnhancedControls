@@ -1,0 +1,259 @@
+package com.spw.enhancedplayback.compat
+
+import com.spw.enhancedplayback.lyrics.LyricLine
+import com.spw.enhancedplayback.lyrics.TransliterationDisplayContext
+
+/**
+ * AMLL 内部富文档的只读投影。只保留与原文字符区间及生成标记有关的数据，
+ * 不复制或调用 AMLL 的注音生成算法。
+ */
+data class AmllLyricAnnotation(
+    val start: Int,
+    val end: Int,
+    val text: String,
+    val generated: Boolean
+)
+
+data class AmllPreparedLine(
+    val startMs: Long,
+    val endMs: Long,
+    val original: String,
+    val annotations: List<AmllLyricAnnotation>,
+    val translation: String? = null,
+    val romanization: String? = null
+)
+
+/**
+ * AMLL 当前实际用于渲染的全局显示策略，只投影显示相关布尔值与日语曲目判定。
+ * 这些值不会改变歌词生成或缓存；全局开关切换时由展示层据此隐藏/恢复音译。
+ */
+data class AmllDisplayState(
+    val romanization: Boolean,
+    val japaneseShowRoman: Boolean,
+    val japaneseShowFurigana: Boolean,
+    val japaneseDocument: Boolean
+)
+
+data class AmllPreparedLyrics(
+    val trackKey: String,
+    val lines: List<AmllPreparedLine>,
+    val display: AmllDisplayState? = null
+)
+
+internal fun AmllPreparedLyrics?.toDisplayContext(): TransliterationDisplayContext {
+    val display = this?.display ?: return TransliterationDisplayContext()
+    return TransliterationDisplayContext(
+        amllControlled = true,
+        amllRomanizationEnabled = display.romanization,
+        amllJapaneseRomanEnabled = display.japaneseShowRoman,
+        amllJapaneseDocument = display.japaneseDocument
+    )
+}
+
+/**
+ * 将 AMLL 已生成的注音还原为可读整行罗马音。
+ *
+ * AMLL 的生成结果以逐字符区间的 ruby/annotation 保存，并非原始整行 romanization。
+ * 这里只读取 generated=true 且内容含拉丁字母的注音，按原文 UTF-16 区间插入并保留原文中的
+ * 空格、标点与未注音片段；作者注音、假名振假名不冒充整行罗马音，也不做语言猜测或字段互换。
+ */
+internal fun flattenAmllGeneratedRomanization(
+    original: String,
+    annotations: List<AmllLyricAnnotation>
+): String? {
+    if (original.isEmpty() || annotations.isEmpty()) return null
+    val usable = annotations.asSequence()
+        .filter { it.generated }
+        .filter { it.start >= 0 && it.end > it.start && it.end <= original.length }
+        .filter { annotation -> annotation.text.any { hasLatinLetter(it) } }
+        .sortedWith(compareBy<AmllLyricAnnotation> { it.start }.thenBy { it.end })
+        .toList()
+    if (usable.isEmpty()) return null
+
+    val out = StringBuilder(original.length + 16)
+    var cursor = 0
+    for (annotation in usable) {
+        if (annotation.start < cursor) continue
+        out.append(original, cursor, annotation.start)
+        out.append(annotation.text)
+        cursor = annotation.end
+    }
+    out.append(original, cursor, original.length)
+    val flattened = out.toString().replace(WHITESPACE, " ").trim()
+    return flattened.takeIf { it.isNotEmpty() && it != original }
+}
+
+private fun hasLatinLetter(c: Char): Boolean =
+    Character.UnicodeScript.of(c.code) == Character.UnicodeScript.LATIN
+
+/**
+ * 将 AMLL 已准备的辅助歌词只读投影回插件自己的原始歌词行。
+ *
+ * 先按规范化整行原文与最近开始时间建立精确关联（复用 AMLL 接收 SPW 歌词时的 1500 ms 容差）。
+ * 重新应用歌词后 SPW 可能把主句与背景和声合并为 `主句 (和声)`，而 AMLL 保存为两行并分别生成
+ * 注音：仅对精确未命中的行，再以去掉尾部括号后的主句作同时间匹配，并在该行有效时间窗内收拢
+ * AMLL 已为括号内原文生成的罗马音，按原顺序以括号还原。最后一步只读取现成生成结果，不推断
+ * 新和声、不按数组下标拼接、不按字段名或字符集猜测轨道。除生成注音外，同时保留 AMLL 已准备
+ * 文档中的自带/对齐罗马音，供显示策略优先选择；不覆盖上游原始字段。旧文档或时间窗外不匹配时
+ * 保持空缺，缺失、曲目变化或 AMLL 不可用均回退原始 SPW Lyrics 时间轴。
+ */
+internal fun attachAmllGeneratedRomanizations(
+    lines: List<LyricLine>,
+    prepared: AmllPreparedLyrics?
+): List<LyricLine> {
+    if (prepared == null || lines.isEmpty() || prepared.lines.isEmpty()) return lines
+    val candidates = prepared.lines.mapIndexed { index, line ->
+        AmllProjection(
+            index = index,
+            startMs = line.startMs,
+            normalizedText = normalizeLyricText(line.original),
+            generated = flattenAmllGeneratedRomanization(line.original, line.annotations),
+            translation = cleanAmllSecondary(line.translation),
+            romanization = cleanAmllSecondary(line.romanization),
+            rolesResolved = line.translation != null && line.romanization != null
+        )
+    }
+    if (candidates.isEmpty()) return lines
+    val byText = candidates.groupBy { it.normalizedText }
+    val used = BooleanArray(candidates.size)
+    var changed = false
+    val attached = arrayOfNulls<AttachedReadings>(lines.size)
+
+    fun nearestUnused(normalized: String, startMs: Long): AmllProjection? {
+        val matches = byText[normalized] ?: return null
+        var best: AmllProjection? = null
+        var bestDelta = Long.MAX_VALUE
+        for (candidate in matches) {
+            if (used[candidate.index]) continue
+            val delta = kotlin.math.abs(startMs - candidate.startMs)
+            if (delta <= AMLL_MATCH_TOLERANCE_MS && delta < bestDelta) {
+                bestDelta = delta
+                best = candidate
+            }
+        }
+        return best
+    }
+
+    // 第一遍覆盖全部精确行，避免后面的合并行抢占仍可独立精确匹配的 AMLL 行。
+    for ((index, line) in lines.withIndex()) {
+        val normalized = normalizeLyricText(line.text)
+        if (normalized.isEmpty()) continue
+        val best = nearestUnused(normalized, line.startMs) ?: continue
+        used[best.index] = true
+        attached[index] = AttachedReadings(
+            generated = best.generated,
+            romanization = best.romanization,
+            translation = best.translation.takeIf { best.rolesResolved },
+            rolesResolved = best.rolesResolved
+        )
+        changed = true
+    }
+
+    // 第二遍仅处理 SPW 合并了背景和声、AMLL 仍分开的重新应用场景。
+    for ((index, line) in lines.withIndex()) {
+        if (attached[index] != null) continue
+        val normalized = normalizeLyricText(line.text)
+        if (normalized.isEmpty()) continue
+        val suffix = splitTrailingParentheticalGroups(normalized) ?: continue
+        val main = nearestUnused(suffix.mainText, line.startMs) ?: continue
+        used[main.index] = true
+        val nextStart = lines.asSequence()
+            .map { it.startMs }
+            .filter { it > line.startMs }
+            .minOrNull()
+        val windowEndExclusive = nextStart ?: line.endMs.takeIf { it > line.startMs }
+        val backgrounds = ArrayList<AmllProjection>()
+        for (group in suffix.groups) {
+            val background = byText[group].orEmpty()
+                .filter { !used[it.index] }
+                .filter { it.startMs >= line.startMs }
+                .filter { windowEndExclusive == null || it.startMs < windowEndExclusive }
+                .minByOrNull { it.startMs }
+            if (background != null) {
+                used[background.index] = true
+                backgrounds.add(background)
+            }
+        }
+        val generated = main.generated?.let { reading ->
+            composeWithBackgrounds(reading, backgrounds.mapNotNull { it.generated })
+        }
+        val romanization = main.romanization?.let { reading ->
+            composeWithBackgrounds(reading, backgrounds.mapNotNull { it.romanization })
+        }
+        attached[index] = AttachedReadings(
+            generated = generated,
+            romanization = romanization,
+            translation = main.translation.takeIf { main.rolesResolved },
+            rolesResolved = main.rolesResolved
+        )
+        changed = true
+    }
+    if (!changed) return lines
+    return lines.mapIndexed { index, line ->
+        val reading = attached[index] ?: return@mapIndexed line
+        line.copy(
+            amllGeneratedRomanization = reading.generated,
+            amllRomanization = reading.romanization,
+            amllTranslation = reading.translation,
+            amllRolesResolved = reading.rolesResolved
+        )
+    }
+}
+
+private data class AmllProjection(
+    val index: Int,
+    val startMs: Long,
+    val normalizedText: String,
+    val generated: String?,
+    val translation: String?,
+    val romanization: String?,
+    val rolesResolved: Boolean
+)
+
+private data class AttachedReadings(
+    val generated: String?,
+    val romanization: String?,
+    val translation: String?,
+    val rolesResolved: Boolean
+)
+
+private fun composeWithBackgrounds(main: String, backgrounds: List<String>): String = buildString {
+    append(main)
+    for (background in backgrounds) {
+        append(" (")
+        append(background)
+        append(')')
+    }
+}
+
+private fun cleanAmllSecondary(raw: String?): String? =
+    raw?.trim()?.replace(WHITESPACE, " ")?.takeIf { it.isNotEmpty() }
+
+private data class ParentheticalSuffix(
+    val mainText: String,
+    val groups: List<String>
+)
+
+/**
+ * 只识别句尾括号分组，返回去掉全部分组后的主句。括号内文本同样经过空白规范化，
+ * 以便与 AMLL 分开保存的原文行比较；句中没有有效主句时不启用该路径。
+ */
+private fun splitTrailingParentheticalGroups(normalized: String): ParentheticalSuffix? {
+    var rest = normalized.trim()
+    val groups = ArrayList<String>()
+    while (true) {
+        val match = TRAILING_GROUP.find(rest) ?: break
+        val content = match.groupValues[1].trim()
+        if (content.isEmpty()) break
+        groups.add(0, content)
+        rest = rest.substring(0, match.range.first).trimEnd()
+    }
+    if (groups.isEmpty() || rest.isEmpty()) return null
+    return ParentheticalSuffix(mainText = rest, groups = groups)
+}
+
+private fun normalizeLyricText(value: String): String = value.trim().replace(WHITESPACE, " ")
+
+private val WHITESPACE = Regex("\\s+")
+private val TRAILING_GROUP = Regex("\\s*[(（]([^()（）]+)[)）]\\s*$")
+private const val AMLL_MATCH_TOLERANCE_MS = 1_500L

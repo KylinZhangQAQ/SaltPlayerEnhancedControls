@@ -14,6 +14,20 @@ object SpwLyricsJmxClient {
     private val server: MBeanServer = ManagementFactory.getPlatformMBeanServer()
     private val lyricsObjectName: ObjectName = ObjectName("dev.gaboron.spw:type=Lyrics,version=1")
 
+    /**
+     * SPW-Lyrics JMX 结构化行类型，与 AMLL 读取的权威 translation/romanization 字段一致。
+     * TTML/SPL 仍用于保留逐字与原始时间结构，此投影用于校正辅助轨角色而不按字段内容猜测。
+     */
+    data class StructuredLine(
+        val startMs: Long = 0L,
+        val endMs: Long = 0L,
+        val text: String = "",
+        val translation: String = "",
+        val romanization: String = "",
+        val background: Boolean = false,
+        val agent: String = ""
+    )
+
     data class Snapshot(
         val sessionId: String,
         val revision: Long,
@@ -34,7 +48,8 @@ object SpwLyricsJmxClient {
         val offsetMs: Long,
         val status: String,
         val updating: Boolean,
-        val updatedAtNanos: Long
+        val updatedAtNanos: Long,
+        val lines: List<StructuredLine> = emptyList()
     ) {
         val isReady: Boolean get() = status == "ready"
         val isExplicitEmpty: Boolean get() = status == "empty"
@@ -82,7 +97,8 @@ object SpwLyricsJmxClient {
             offsetMs = raw.readLong("offsetMs").coerceIn(-600_000L, 600_000L),
             status = raw.readString("status"),
             updating = raw.get("updating") == true,
-            updatedAtNanos = raw.readLong("updatedAtNanos")
+            updatedAtNanos = raw.readLong("updatedAtNanos"),
+            lines = raw.readStructuredLines()
         )
     } catch (_: Throwable) {
         null
@@ -93,4 +109,30 @@ object SpwLyricsJmxClient {
 
     private fun CompositeData.readLong(key: String): Long =
         if (containsKey(key)) (get(key) as? Number)?.toLong() ?: 0L else 0L
+
+    private fun CompositeData.readBoolean(key: String): Boolean =
+        if (containsKey(key)) get(key) == true else false
+
+    private fun CompositeData.readStructuredLines(): List<StructuredLine> {
+        if (!containsKey("lines")) return emptyList()
+        val rawLines = when (val value = get("lines")) {
+            is Array<*> -> value.asList()
+            is Iterable<*> -> value.toList()
+            else -> return emptyList()
+        }
+        return rawLines.mapNotNull { item ->
+            val row = item as? CompositeData ?: return@mapNotNull null
+            val text = row.readString("text")
+            if (text.isBlank()) return@mapNotNull null
+            StructuredLine(
+                startMs = row.readLong("startMs"),
+                endMs = row.readLong("endMs"),
+                text = text,
+                translation = row.readString("translation"),
+                romanization = row.readString("romanization"),
+                background = row.readBoolean("background"),
+                agent = row.readString("agent")
+            )
+        }
+    }
 }

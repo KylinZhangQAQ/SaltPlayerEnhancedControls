@@ -214,7 +214,8 @@ internal fun resolveMiniLyricsSlots(
     val (lyricPrimary, lyricSecondary) = MiniLyricsCoordinator.formatDisplayLines(
         line = activeLine,
         cfg = cfg,
-        fallbackSubtitle = bottomInfoSubtitle
+        fallbackSubtitle = bottomInfoSubtitle,
+        transliterationContext = lyricsState.transliterationContext
     )
     if (lyricPrimary.isBlank()) return null
 
@@ -233,7 +234,7 @@ internal fun resolveMiniLyricsSlots(
         wordByWordEnabled = cfg.wordByWordHighlight
     )
 
-    val hasTranslationLine = shouldScrollSecondaryLyric(activeLine, cfg)
+    val hasTranslationLine = shouldScrollSecondaryLyric(activeLine, cfg, lyricsState.transliterationContext)
     val secondarySlot = when {
         hasTranslationLine && lyricSecondary.isNotBlank() -> SecondaryRowSlotState(
             kind = SecondarySlotKind.TRANSLATION,

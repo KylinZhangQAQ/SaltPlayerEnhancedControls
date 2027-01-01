@@ -67,6 +67,7 @@ data class ScrollingTitleConfig(
 
 data class MiniLyricsConfig(
     val enabled: Boolean = true,
+    val seekbarPreviewEnabled: Boolean = true,
     val showTranslation: Boolean = true,
     val showTransliteration: Boolean = false,
     val wordByWordHighlight: Boolean = true,

@@ -1,10 +1,16 @@
 package com.spw.enhancedplayback.lyrics
 
 import com.spw.enhancedplayback.compat.SpwLyricsJmxClient
+import com.spw.enhancedplayback.compat.AmllPreparedLyrics
+import com.spw.enhancedplayback.compat.AmllPreparedLyricsReader
+import com.spw.enhancedplayback.compat.attachAmllGeneratedRomanizations
+import com.spw.enhancedplayback.compat.applySpwStructuredRoles
+import com.spw.enhancedplayback.compat.toDisplayContext
 import com.spw.enhancedplayback.config.MiniLyricsConfig
 import com.spw.enhancedplayback.logger.LogLevel
 import com.spw.enhancedplayback.logger.PluginLogger
 import com.spw.enhancedplayback.playback.PlaybackStateHub
+import com.spw.enhancedplayback.playback.TrackInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -23,11 +29,16 @@ class MiniLyricsCoordinator(
     private val playbackHub: PlaybackStateHub,
     private val logger: PluginLogger,
     private val configProvider: () -> MiniLyricsConfig,
-    private val jmxReader: () -> SpwLyricsJmxClient.Snapshot? = { SpwLyricsJmxClient.readSnapshot() }
+    private val jmxReader: () -> SpwLyricsJmxClient.Snapshot? = { SpwLyricsJmxClient.readSnapshot() },
+    private val amllPreparedProvider: ((TrackInfo) -> AmllPreparedLyrics?)? = null
 ) : AutoCloseable {
 
     private val _state = MutableStateFlow(ActiveLyricsState())
     val state: StateFlow<ActiveLyricsState> = _state.asStateFlow()
+
+    // 独立于当前播放行的完整时间轴：进度条悬停查询指定目标时间，不能依赖当前播放位置选中的行。
+    private val _previewTimeline = MutableStateFlow(LyricsTimeline())
+    val previewTimeline: StateFlow<LyricsTimeline> = _previewTimeline.asStateFlow()
 
     private val lock = Any()
     private var lastJmxSessionId: String = ""
@@ -44,6 +55,10 @@ class MiniLyricsCoordinator(
     private var cachedHostLines: List<LyricLine> = emptyList()
     private var lastHostRawSize: Int = -1
     private var lastHostFirstText: String = ""
+    private var lastAmllRawLines: List<LyricLine>? = null
+    private var lastAmllPrepared: AmllPreparedLyrics? = null
+    private var lastAmllEnrichedLines: List<LyricLine>? = null
+    private var lastTransliterationContext: TransliterationDisplayContext = TransliterationDisplayContext()
 
     private val ticker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "spw-enhanced-minilyrics").apply { isDaemon = true }
@@ -62,7 +77,8 @@ class MiniLyricsCoordinator(
      * 配置变化时立即异步刷新一次歌词快照，避免从关闭切换为开启迷你歌词时等待 160ms 轮询周期。
      */
     fun onConfigChanged() {
-        if (configProvider().enabled) {
+        val cfg = configProvider()
+        if (cfg.enabled || cfg.seekbarPreviewEnabled) {
             ticker.execute {
                 runCatching { tick() }.onFailure {
                     logger.logSampled("tick_cfg_err", 10_000L, LogLevel.ERROR, TAG, "配置变更触发歌词刷新异常: ${it.message}")
@@ -72,7 +88,8 @@ class MiniLyricsCoordinator(
     }
 
     fun tick() = synchronized(lock) {
-        if (!configProvider().enabled) return@synchronized
+        val activeCfg = configProvider()
+        if (!activeCfg.enabled && !activeCfg.seekbarPreviewEnabled) return@synchronized
 
         val track = playbackHub.currentTrack.value
         val trackKey = track.stableKey
@@ -92,7 +109,9 @@ class MiniLyricsCoordinator(
             lastJmxRevision = -1L
             lastHostRawSize = -1
             lastHostFirstText = ""
+            lastTransliterationContext = TransliterationDisplayContext()
             _state.value = ActiveLyricsState(trackKey = trackKey)
+            _previewTimeline.value = LyricsTimeline(trackKey = trackKey)
             if (trackKey.isNotEmpty()) {
                 logger.info(TAG, "切歌清空旧歌词，等待新曲有效歌词: title='${track.title}', artist='${track.artist}'")
             }
@@ -109,6 +128,7 @@ class MiniLyricsCoordinator(
             val isMismatchedTrack = isJmxSnapshotMismatched(jmx, track)
 
             if (isBlockedOldRevision || isMismatchedTrack) {
+                publishTimeline(trackKey, emptyList(), 0L, LyricsSourceKind.NONE)
                 publishState(
                     trackKey = trackKey,
                     sourceKind = LyricsSourceKind.NONE,
@@ -151,8 +171,11 @@ class MiniLyricsCoordinator(
 
             when {
                 jmx.isReady && cachedJmxLines.isNotEmpty() -> {
-                    val idx = LyricsParser.findActiveLineIndex(cachedJmxLines, posMs, cachedJmxOffsetMs)
-                    val line = if (idx in cachedJmxLines.indices) cachedJmxLines[idx] else null
+                    val enriched = publishTimeline(
+                        trackKey, cachedJmxLines, cachedJmxOffsetMs, LyricsSourceKind.SPW_LYRICS_JMX
+                    )
+                    val idx = LyricsParser.findActiveLineIndex(enriched, posMs, cachedJmxOffsetMs)
+                    val line = if (idx in enriched.indices) enriched[idx] else null
                     publishState(
                         trackKey = trackKey,
                         sourceKind = LyricsSourceKind.SPW_LYRICS_JMX,
@@ -165,6 +188,7 @@ class MiniLyricsCoordinator(
                     return@synchronized
                 }
                 jmx.isExplicitEmpty -> {
+                    publishTimeline(trackKey, emptyList(), cachedJmxOffsetMs, LyricsSourceKind.SPW_LYRICS_JMX)
                     publishState(
                         trackKey = trackKey,
                         sourceKind = LyricsSourceKind.SPW_LYRICS_JMX,
@@ -204,8 +228,9 @@ class MiniLyricsCoordinator(
 
         val directLine = LyricsParser.fromWorkshopLine(playbackHub.hostLyricsLine.value)
         if (cachedHostLines.isNotEmpty()) {
-            val idx = LyricsParser.findActiveLineIndex(cachedHostLines, posMs, 0L)
-            val resolved = if (idx in cachedHostLines.indices) cachedHostLines[idx] else directLine
+            val enriched = publishTimeline(trackKey, cachedHostLines, 0L, LyricsSourceKind.WORKSHOP_API)
+            val idx = LyricsParser.findActiveLineIndex(enriched, posMs, 0L)
+            val resolved = if (idx in enriched.indices) enriched[idx] else directLine
             publishState(
                 trackKey = trackKey,
                 sourceKind = LyricsSourceKind.WORKSHOP_API,
@@ -215,15 +240,17 @@ class MiniLyricsCoordinator(
                 hasTimeline = true
             )
         } else if (directLine != null) {
+            val enriched = publishTimeline(trackKey, listOf(directLine), 0L, LyricsSourceKind.WORKSHOP_API)
             publishState(
                 trackKey = trackKey,
                 sourceKind = LyricsSourceKind.WORKSHOP_API,
                 sourceLabel = "SPW-Host",
-                line = directLine,
+                line = enriched.firstOrNull() ?: directLine,
                 lineIndex = 0,
                 hasTimeline = true
             )
         } else {
+            publishTimeline(trackKey, emptyList(), 0L, LyricsSourceKind.NONE)
             publishState(
                 trackKey = trackKey,
                 sourceKind = LyricsSourceKind.NONE,
@@ -236,15 +263,101 @@ class MiniLyricsCoordinator(
     }
 
     private fun parseJmxSnapshot(jmx: SpwLyricsJmxClient.Snapshot): List<LyricLine> {
-        if (jmx.ttml.isNotBlank()) {
-            val ttmlLines = LyricsParser.parseTtml(jmx.ttml)
-            if (ttmlLines.isNotEmpty()) return ttmlLines
+        val parsed = if (jmx.ttml.isNotBlank()) {
+            LyricsParser.parseTtml(jmx.ttml).ifEmpty {
+                if (jmx.spl.isNotBlank()) LyricsParser.parseLrc(jmx.spl) else emptyList()
+            }
+        } else if (jmx.spl.isNotBlank()) {
+            LyricsParser.parseLrc(jmx.spl)
+        } else {
+            emptyList()
         }
-        if (jmx.spl.isNotBlank()) {
-            val lrcLines = LyricsParser.parseLrc(jmx.spl)
-            if (lrcLines.isNotEmpty()) return lrcLines
+        val lines = parsed.ifEmpty {
+            jmx.lines.mapNotNull { role ->
+                val text = role.text.trim()
+                if (text.isEmpty()) return@mapNotNull null
+                LyricLine(
+                    startMs = role.startMs.coerceAtLeast(0L),
+                    endMs = role.endMs.coerceAtLeast(role.startMs),
+                    text = text,
+                    translation = LyricsParser.sanitizeSecondaryText(role.translation),
+                    transliteration = LyricsParser.sanitizeSecondaryText(role.romanization)
+                )
+            }.sortedBy { it.startMs }
         }
-        return emptyList()
+        return applySpwStructuredRoles(lines, jmx.lines, jmx.offsetMs)
+    }
+
+    private fun publishTimeline(
+        trackKey: String,
+        lines: List<LyricLine>,
+        offsetMs: Long,
+        sourceKind: LyricsSourceKind
+    ): List<LyricLine> {
+        var preparedForTick: AmllPreparedLyrics? = null
+        val enrichedLines = if (lines.isEmpty()) {
+            lines
+        } else {
+            val track = playbackHub.currentTrack.value
+            val prepared = if (track.stableKey == trackKey) {
+                readAmllPrepared(track)
+            } else {
+                null
+            }
+            preparedForTick = prepared
+            if (lastAmllRawLines === lines && lastAmllPrepared === prepared) {
+                lastAmllEnrichedLines ?: lines
+            } else {
+                attachAmllGeneratedRomanizations(lines, prepared).also { enriched ->
+                    lastAmllRawLines = lines
+                    lastAmllPrepared = prepared
+                    lastAmllEnrichedLines = enriched
+                }
+            }
+        }
+        val transliterationContext = preparedForTick.toDisplayContext()
+        lastTransliterationContext = transliterationContext
+        val prev = _previewTimeline.value
+        if (prev.trackKey == trackKey && prev.offsetMs == offsetMs && prev.sourceKind == sourceKind &&
+            prev.transliterationContext == transliterationContext &&
+            (prev.lines === enrichedLines || prev.lines == enrichedLines)) {
+            return enrichedLines
+        }
+        if (enrichedLines !== lines) {
+            val applied = enrichedLines.count { it.amllGeneratedRomanization != null }
+            if (applied > 0) {
+                logger.logSampled(
+                    sampleKey = "amll_aux_applied",
+                    minIntervalMs = 2_000L,
+                    level = LogLevel.DEBUG,
+                    tag = TAG,
+                    message = "已合并 AMLL 辅助歌词: generated=$applied, trackKey=$trackKey"
+                )
+            }
+        }
+        _previewTimeline.value = LyricsTimeline(
+            trackKey = trackKey,
+            lines = enrichedLines,
+            offsetMs = offsetMs,
+            sourceKind = sourceKind,
+            transliterationContext = transliterationContext
+        )
+        return enrichedLines
+    }
+
+    private fun readAmllPrepared(track: TrackInfo): AmllPreparedLyrics? {
+        amllPreparedProvider?.let { provider ->
+            return runCatching { provider(track) }.getOrNull()
+        }
+        return AmllPreparedLyricsReader.readCurrent(track.id, track.path) { failure ->
+            logger.logSampled(
+                sampleKey = "amll_prepared_read",
+                minIntervalMs = 30_000L,
+                level = LogLevel.WARN,
+                tag = TAG,
+                message = "AMLL 自动注音只读兼容不可用，保留 SPW Lyrics 数据: ${failure.javaClass.simpleName}: ${failure.message}"
+            )
+        }
     }
 
     private fun publishState(
@@ -264,7 +377,8 @@ class MiniLyricsCoordinator(
             currentLine = line,
             lineIndex = lineIndex,
             hasTimeline = hasTimeline,
-            offsetMs = offsetMs
+            offsetMs = offsetMs,
+            transliterationContext = lastTransliterationContext
         )
         if (prev != next) {
             _state.value = next
@@ -298,11 +412,15 @@ class MiniLyricsCoordinator(
         fun formatDisplayLines(
             line: LyricLine,
             cfg: MiniLyricsConfig,
-            fallbackSubtitle: String
+            fallbackSubtitle: String,
+            transliterationContext: TransliterationDisplayContext = TransliterationDisplayContext()
         ): Pair<String, String> {
             val original = line.text.trim().takeUnless { LyricsParser.isEmptyPlaceholder(it) }.orEmpty()
-            val translation = LyricsParser.sanitizeSecondaryText(line.translation).orEmpty()
-            val roman = LyricsParser.sanitizeSecondaryText(line.transliteration).orEmpty()
+            val translation = line.preferredTranslation().orEmpty()
+            val displayPolicy = TransliterationDisplayPolicy.resolve(cfg, transliterationContext)
+            val roman = line.preferredRomanization()
+                .takeIf { displayPolicy.allowsRomanization(original) }
+                .orEmpty()
 
             if (original.isEmpty()) {
                 val onlySub = when {
@@ -315,7 +433,7 @@ class MiniLyricsCoordinator(
 
             val secondLine = when {
                 cfg.showTranslation && translation.isNotEmpty() -> translation
-                cfg.showTransliteration && roman.isNotEmpty() -> roman
+                roman.isNotEmpty() -> roman
                 else -> fallbackSubtitle
             }
             return original to secondLine

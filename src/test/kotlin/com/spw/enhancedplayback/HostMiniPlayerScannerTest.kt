@@ -27,6 +27,9 @@ class HostMiniPlayerScannerTest {
         assertNotNull(targets.hoverStateClass, "Should discover MiniPlayer hover state class")
         assertNotNull(targets.hoverSetterMethod, "Should discover MiniPlayer hover setter method")
         assertNotNull(targets.menuWrapperClass, "Should discover MiniPlayerMenu wrapper class")
+        assertNotNull(targets.timeHoverOwnerClass, "Should discover native MiniTime hover tooltip owner")
+        assertNotNull(targets.timeHoverMethod, "Should discover native MiniTimeHoverPopup call target")
+        assertNotNull(targets.timeHoverModelClass, "Should discover hover timestamp/anchor model class")
         assertTrue(
             targets.trackInfoMethod != null || targets.collapseMethod != null,
             "Should identify either 1.21+ MiniPlayerTrackInfo or 1.20 Collapse layout"

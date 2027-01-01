@@ -118,6 +118,7 @@ class ConfigStore(
 
             val miniLyrics = MiniLyricsConfig(
                 enabled = helper.getBool("mini_lyrics.enabled", true),
+                seekbarPreviewEnabled = helper.getBool("mini_lyrics.seekbar_preview_enabled", true),
                 showTranslation = helper.getBool("mini_lyrics.show_translation", true),
                 showTransliteration = helper.getBool("mini_lyrics.show_transliteration", false),
                 wordByWordHighlight = helper.getBool("mini_lyrics.word_by_word_highlight", true),

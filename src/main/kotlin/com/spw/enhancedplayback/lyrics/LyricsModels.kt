@@ -12,7 +12,14 @@ data class LyricLine(
     val text: String,
     val translation: String? = null,
     val transliteration: String? = null,
-    val words: List<LyricWord> = emptyList()
+    val words: List<LyricWord> = emptyList(),
+    // AMLL 对当前原文实际生成的罗马音（只读兼容层附加，不参与上游歌词持久化）。
+    val amllGeneratedRomanization: String? = null,
+    // AMLL 已准备文档保留的自带/对齐罗马音；与生成注音分开保存，避免丢失数据来源。
+    val amllRomanization: String? = null,
+    // AMLL 已完成角色分类的译文与标记；仅用于校正上游合并副文本的角色，不删除 raw 字段。
+    val amllTranslation: String? = null,
+    val amllRolesResolved: Boolean = false
 )
 
 enum class LyricsSourceKind {
@@ -28,5 +35,19 @@ data class ActiveLyricsState(
     val currentLine: LyricLine? = null,
     val lineIndex: Int = -1,
     val hasTimeline: Boolean = false,
-    val offsetMs: Long = 0L
+    val offsetMs: Long = 0L,
+    val transliterationContext: TransliterationDisplayContext = TransliterationDisplayContext()
+)
+
+/**
+ * 当前歌曲完整、只读的歌词时间轴，供与播放位置无关的查询使用（例如进度条时间戳预览）。
+ * 原文、翻译、音译（罗马音）已在每个 LyricLine 内通过解析器的显式结构完成关联，
+ * 消费方不得再按数组下标把不同时间轴的字段拼在一起。
+ */
+data class LyricsTimeline(
+    val trackKey: String = "",
+    val lines: List<LyricLine> = emptyList(),
+    val offsetMs: Long = 0L,
+    val sourceKind: LyricsSourceKind = LyricsSourceKind.NONE,
+    val transliterationContext: TransliterationDisplayContext = TransliterationDisplayContext()
 )

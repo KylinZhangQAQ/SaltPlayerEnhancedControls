@@ -10,7 +10,7 @@ plugins {
 }
 
 group = "com.spw.enhancedplayback"
-version = "1.0.8"
+version = "1.1.2"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -76,7 +76,7 @@ spmod {
     PluginName = "SPW Enhanced Playback"
     PluginProvider = "KylinZhangQAQ"
     PluginVersion = project.version.toString()
-    PluginDescription = "Salt Player for Windows 综合增强插件：播放进度记忆、底栏歌曲名称自动滚动、底栏迷你歌词模式（兼容 SPW-Lyrics）。"
+    PluginDescription = "Salt Player for Windows 综合增强插件：播放进度记忆、歌曲名称自动滚动、底栏迷你歌词与进度条歌词时间戳预览（兼容 SPW-Lyrics）。"
     PluginOpenSourceUrl = "https://github.com/KylinZhangQAQ/SaltPlayerEnhancedControls"
     PluginHasConfig = true
     PluginPermissions = listOf(

@@ -56,6 +56,10 @@ import com.spw.enhancedplayback.logger.PluginLogger
 import com.spw.enhancedplayback.lyrics.LyricLine
 import com.spw.enhancedplayback.lyrics.LyricsParser
 import com.spw.enhancedplayback.lyrics.MiniLyricsCoordinator
+import com.spw.enhancedplayback.lyrics.TransliterationDisplayContext
+import com.spw.enhancedplayback.lyrics.TransliterationDisplayPolicy
+import com.spw.enhancedplayback.lyrics.preferredRomanization
+import com.spw.enhancedplayback.lyrics.preferredTranslation
 import com.spw.enhancedplayback.playback.PlaybackStateHub
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
@@ -229,15 +233,29 @@ internal class MenuPopupTracker {
 }
 
 /**
+ * 宿主原生悬停模型的一次只读快照：targetTimeMs 已由宿主按当前时长与悬停位置算好；
+ * anchorPacked 为指针锚点两个 float 编码的 packed long，仅供复制原生提示框定位。
+ */
+internal data class NativeSeekbarHoverSnapshot(
+    val targetTimeMs: Long,
+    val anchorPacked: Long
+)
+
+/**
  * 仅当迷你歌词存在原文且第二行展示真实翻译或音译时，才为第二行启用独立跑马灯；
  * 翻译缺失时的回退副标题、纯翻译歌词的副标题以及标题模式下的歌手名均保持普通省略号显示。
  */
-internal fun shouldScrollSecondaryLyric(line: LyricLine?, cfg: MiniLyricsConfig): Boolean {
+internal fun shouldScrollSecondaryLyric(
+    line: LyricLine?,
+    cfg: MiniLyricsConfig,
+    transliterationContext: TransliterationDisplayContext = TransliterationDisplayContext()
+): Boolean {
     line ?: return false
     val original = line.text.trim().takeUnless { LyricsParser.isEmptyPlaceholder(it) }.orEmpty()
     if (original.isEmpty()) return false
-    val hasTranslation = cfg.showTranslation && !LyricsParser.sanitizeSecondaryText(line.translation).isNullOrEmpty()
-    val hasTransliteration = cfg.showTransliteration && !LyricsParser.sanitizeSecondaryText(line.transliteration).isNullOrEmpty()
+    val hasTranslation = cfg.showTranslation && !line.preferredTranslation().isNullOrEmpty()
+    val policy = TransliterationDisplayPolicy.resolve(cfg, transliterationContext)
+    val hasTransliteration = policy.allowsRomanization(original) && !line.preferredRomanization().isNullOrEmpty()
     return hasTranslation || hasTransliteration
 }
 
@@ -270,6 +288,12 @@ class MiniPlayerHookManager(
     private var targets: MiniPlayerTargets? = null
     private var originalControlMethod: Method? = null
     private var originalMenuWrapperMethod: Method? = null
+    private var previewModelObserverHandle: HookHandle? = null
+    private var previewPopupHandle: HookHandle? = null
+    private var hoverTargetTimeGetter: Method? = null
+    private var hoverAnchorStateGetter: Method? = null
+    private var hoverAnchorPositionGetter: Method? = null
+    private val nativeHoverSnapshot = MutableStateFlow<NativeSeekbarHoverSnapshot?>(null)
     private var hoverExitTask: ScheduledFuture<*>? = null
     @Volatile
     private var lastCollapsedBarState: Boolean? = null
@@ -305,11 +329,12 @@ class MiniPlayerHookManager(
     private fun syncHooks() = synchronized(lock) {
         if (!active.get()) return@synchronized
         val cfg = configStore.config.value
-        val needUiHooks = cfg.scrollingTitle.enabled || cfg.miniLyrics.enabled
+        val needUiHooks = cfg.scrollingTitle.enabled || cfg.miniLyrics.enabled ||
+            cfg.miniLyrics.seekbarPreviewEnabled
 
         if (!needUiHooks) {
-            if (handles.isNotEmpty()) {
-                logger.info(TAG, "滚动标题与迷你歌词均已关闭，注销底栏 UI Hook 恢复原生界面。")
+            if (handles.isNotEmpty() || previewModelObserverHandle != null || previewPopupHandle != null) {
+                logger.info(TAG, "滚动标题、迷你歌词与进度条歌词预览均已关闭，注销底栏 UI Hook 恢复原生界面。")
                 uninstallHooksLocked()
             }
             return@synchronized
@@ -323,15 +348,16 @@ class MiniPlayerHookManager(
             return@synchronized
         }
 
-        if (handles.isNotEmpty()) return@synchronized
-
-        val resolved = targets ?: discoverTargetsLocked()
-        if (resolved == null) {
-            logger.warn(TAG, "未能识别当前宿主版本的底栏组件结构，已安全降级为原生底栏。")
-            return@synchronized
+        if (handles.isEmpty()) {
+            val resolved = targets ?: discoverTargetsLocked()
+            if (resolved == null) {
+                logger.warn(TAG, "未能识别当前宿主版本的底栏组件结构，已安全降级为原生底栏。")
+                return@synchronized
+            }
+            installHooksLocked(resolved)
         }
 
-        installHooksLocked(resolved)
+        syncSeekbarPreviewHookLocked()
     }
 
     private fun discoverTargetsLocked(): MiniPlayerTargets? {
@@ -348,6 +374,7 @@ class MiniPlayerHookManager(
                     TAG,
                     "宿主底栏结构扫描成功: hoverHook=${found.hoverStateClass != null}, " +
                         "menuWrapper=${found.menuWrapperClass != null}, " +
+                        "seekbarPreviewHook=${found.timeHoverMethod != null}, " +
                         "layout=${if (found.trackInfoMethod != null) "1.21+(MiniPlayerTrackInfo)" else "1.20(Collapse)"}"
                 )
             }
@@ -488,6 +515,138 @@ class MiniPlayerHookManager(
             logger.error(TAG, "底栏 UI Hook 注册失败，正在回滚已安装 Hook。", failure)
             uninstallHooksLocked()
         }
+    }
+
+    /**
+     * 进度条歌词预览使用两个独立的预览专用 Hook，只在预览开启且宿主结构定位成功时安装：
+     * 1. 普通方法 after Hook 只读原生悬停模型，取得宿主已计算好的目标毫秒时间与锚点；
+     * 2. 在原生提示内部唯一的 Popup 调用之后追加增强卡片。
+     *    原生调用使用了 Compose 默认参数，replaceComposable 会被官方 API 跳过；afterComposable 则在
+     *    同锚点、同窗口层级最后绘制不透明增强卡片，自然覆盖原生纯时间提示，不修改宿主参数或行为。
+     * MiniTimeHoverPopup 自身有两个调用点，不能按整类唯一替换；这种拆分既绕过该限制，又绝不替换
+     * MiniTimeSeekbar 的指针手势、时间计算、点击、拖动或 Seek 逻辑。注册失败只降级预览，保留原 6 个 Hook。
+     */
+    private fun syncSeekbarPreviewHookLocked() {
+        val enabled = active.get() && configStore.config.value.miniLyrics.seekbarPreviewEnabled
+        val t = targets
+        if (!enabled || t == null || t.timeHoverOwnerClass == null ||
+            t.timeHoverMethod == null || t.timeHoverModelClass == null) {
+            releaseSeekbarPreviewHookLocked()
+            return
+        }
+        if (previewModelObserverHandle != null && previewPopupHandle != null) return
+        try {
+            val hostCl = Thread.currentThread().contextClassLoader
+            val modelClass = Class.forName(t.timeHoverModelClass, false, hostCl)
+            val targetTimeGetter = modelClass.declaredMethods.firstOrNull { method ->
+                method.name == HOVER_TARGET_TIME_METHOD && method.parameterCount == 0 &&
+                    method.returnType == java.lang.Long.TYPE
+            }?.apply { isAccessible = true } ?: error("未找到原生悬停目标时间 getter")
+            val anchorStateGetter = modelClass.declaredMethods.firstOrNull { method ->
+                method.name == HOVER_ANCHOR_STATE_METHOD && method.parameterCount == 0 &&
+                    method.returnType.name.startsWith("com.xuncorp.voxzen.ui.player.mini.")
+            }?.apply { isAccessible = true } ?: error("未找到原生悬停锚点状态 getter")
+            val anchorPositionGetter = anchorStateGetter.returnType.declaredMethods.firstOrNull { method ->
+                method.name == HOVER_ANCHOR_POSITION_METHOD && method.parameterCount == 0 &&
+                    method.returnType == java.lang.Long.TYPE
+            }?.apply { isAccessible = true } ?: error("未找到原生悬停锚点坐标 getter")
+
+            hoverTargetTimeGetter = targetTimeGetter
+            hoverAnchorStateGetter = anchorStateGetter
+            hoverAnchorPositionGetter = anchorPositionGetter
+            previewModelObserverHandle = WorkshopApi.hookRegistrar.hookMethod(
+                className = t.timeHoverOwnerClass,
+                methodName = HOVER_MODEL_STATE_READER_METHOD,
+                parameterTypes = listOf("androidx.compose.runtime.MutableState"),
+                callback = object : MethodHook(HOOK_PRIORITY) {
+                    override fun after(call: MethodHookParam) {
+                        val model = call.result
+                        if (model == null) {
+                            nativeHoverSnapshot.value = null
+                            return
+                        }
+                        val targetTimeMs = runCatching { targetTimeGetter.invoke(model) as? Long }.getOrNull()
+                        val anchorPacked = runCatching {
+                            val anchorState = anchorStateGetter.invoke(model)
+                            anchorPositionGetter.invoke(anchorState) as? Long
+                        }.getOrNull()
+                        nativeHoverSnapshot.value = if (targetTimeMs != null && anchorPacked != null) {
+                            NativeSeekbarHoverSnapshot(targetTimeMs, anchorPacked)
+                        } else {
+                            null
+                        }
+                    }
+                }
+            )
+            previewPopupHandle = WorkshopApi.hookRegistrar.afterComposable(
+                className = HOST_POPUP_COMPOSABLE_CLASS,
+                methodName = "Popup",
+                inClass = t.timeHoverOwnerClass,
+                parameterTypes = listOf(
+                    "androidx.compose.ui.window.PopupPositionProvider",
+                    "kotlin.jvm.functions.Function0",
+                    "androidx.compose.ui.window.PopupProperties",
+                    "kotlin.jvm.functions.Function2"
+                ),
+                priority = HOOK_PRIORITY
+            ) { call ->
+                EnhancedSeekbarHoverPopup(call)
+            }
+            logger.info(TAG, "进度条歌词预览 Hook 注册成功（只读原生 Hover 模型 + 同锚点覆盖原生时间提示，不修改 Seek 链）。")
+        } catch (failure: Throwable) {
+            releaseSeekbarPreviewHookLocked()
+            logger.warn(TAG, "进度条歌词预览 Hook 注册失败，保留原生时间提示与已有功能: ${failure.message}")
+        }
+    }
+
+    private fun releaseSeekbarPreviewHookLocked() {
+        val popup = previewPopupHandle
+        val observer = previewModelObserverHandle
+        previewPopupHandle = null
+        previewModelObserverHandle = null
+        runCatching { popup?.close() }.onFailure {
+            logger.warn(TAG, "注销进度条歌词预览绘制 Hook 时出现异常: ${it.message}")
+        }
+        runCatching { observer?.close() }.onFailure {
+            logger.warn(TAG, "注销进度条歌词预览只读观察 Hook 时出现异常: ${it.message}")
+        }
+        nativeHoverSnapshot.value = null
+        hoverTargetTimeGetter = null
+        hoverAnchorStateGetter = null
+        hoverAnchorPositionGetter = null
+    }
+
+    /**
+     * 仅绘制增强浮层；同锚点的最后绘制卡片覆盖原生纯时间提示，原生进度条本身保持不变。
+     */
+    @Composable
+    private fun EnhancedSeekbarHoverPopup(@Suppress("UNUSED_PARAMETER") call: UiHookCall) {
+        val cfg by configStore.config.collectAsState()
+        val timeline by lyricsCoordinator.previewTimeline.collectAsState()
+        val track by playbackHub.currentTrack.collectAsState()
+        val hover by nativeHoverSnapshot.collectAsState()
+        if (!cfg.miniLyrics.seekbarPreviewEnabled) return
+        val snapshot = hover ?: return
+        val (anchorX, anchorY) = decodeSeekbarPreviewAnchor(snapshot.anchorPacked)
+        SideEffect {
+            logger.logSampled(
+                sampleKey = "seekbar_preview",
+                minIntervalMs = 1000L,
+                level = LogLevel.DEBUG,
+                tag = TAG,
+                message = "进度条歌词预览显示: target=${snapshot.targetTimeMs}ms, anchor=($anchorX,$anchorY), " +
+                    "timelineTrack=${timeline.trackKey}, currentTrack=${track.stableKey}, lines=${timeline.lines.size}"
+            )
+        }
+
+        SeekbarLyricPreviewPopup(
+            targetTimeMs = snapshot.targetTimeMs,
+            anchorOffsetX = anchorX,
+            anchorOffsetY = anchorY,
+            timeline = timeline,
+            currentTrackKey = track.stableKey,
+            cfg = cfg.miniLyrics
+        )
     }
 
     private fun resetHoverState(reason: String) {
@@ -1167,6 +1326,7 @@ class MiniPlayerHookManager(
     private fun uninstallHooksLocked() {
         runCatching { activeTitleOverlayRestorer?.invoke() }
         activeTitleOverlayRestorer = null
+        releaseSeekbarPreviewHookLocked()
         hoverExitTask?.cancel(false)
         hoverExitTask = null
         val snapshot = handles.asReversed().toList()
@@ -1196,6 +1356,12 @@ class MiniPlayerHookManager(
         private const val TAG = "MiniPlayerUI"
         private const val HOOK_PRIORITY = 60
         private const val POPUP_STATE_CLASS = "com.moriafly.salt.ui.popup.PopupState"
+        // SPW 1.21.0 MiniTime.kt 原生悬停模型的两个只读 getter 与锚点坐标 getter，均在扫描阶段验证返回类型。
+        private const val HOVER_TARGET_TIME_METHOD = "\u037f"
+        private const val HOVER_ANCHOR_STATE_METHOD = "\u0529"
+        private const val HOVER_ANCHOR_POSITION_METHOD = "\u0528"
+        private const val HOVER_MODEL_STATE_READER_METHOD = "\u052b"
+        private const val HOST_POPUP_COMPOSABLE_CLASS = "androidx.compose.ui.window.Popup_skikoKt"
         private val IN_MINI_PLAYER_MENU_COMPOSITION = ThreadLocal.withInitial { false }
 
         private val nodeCoordinatorClass: Class<*>? by lazy {
