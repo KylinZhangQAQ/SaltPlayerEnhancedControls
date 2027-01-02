@@ -20,8 +20,9 @@ data class TransliterationDisplayContext(
  *
  * 优先级：插件显示开关与 AMLL 全局「显示音译」共同作为总闸；总闸开启时再应用
  * AMLL 的日语注音方式。总闸关闭只返回“不显示音译”，不修改任何歌词数据。
- * Salt Player 宿主原生罗马音（HostNativeRuby）是独立来源，只由插件「显示罗马音」
- * 与宿主自身注音模式控制，不套用此 AMLL 总闸；详见 SeekbarLyricPreview 的来源选择。
+ * AMLL 是否启用决定进度条预览的罗马音来源。此策略只约束 AMLL/上游辅助音译的显示；
+ * 宿主原生来源分支由插件「显示罗马音」与宿主自身注音模式控制，不套用 AMLL 总闸。
+ * 详见 SeekbarLyricPreview 的互斥来源分支。
  */
 data class TransliterationDisplayPolicy(
     val enabled: Boolean,

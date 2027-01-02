@@ -16,6 +16,7 @@ import com.spw.enhancedplayback.lyrics.LyricPreviewRowKind
 import com.spw.enhancedplayback.lyrics.LyricWord
 import com.spw.enhancedplayback.lyrics.LyricsTimeline
 import com.spw.enhancedplayback.lyrics.MiniLyricsCoordinator
+import com.spw.enhancedplayback.lyrics.TransliterationDisplayContext
 import com.spw.enhancedplayback.lyrics.resolveSeekbarLyricPreview
 import com.spw.enhancedplayback.playback.PlaybackMemoryManager
 import com.spw.enhancedplayback.playback.PlaybackStateHub
@@ -200,7 +201,7 @@ class AmllPreparedLyricsTest {
     }
 
     @Test
-    fun `preview prefers AMLL generated romanization over raw field and still follows toggles`() {
+    fun `preview uses only AMLL generated romanization and never falls back to upstream transliteration`() {
         val base = LyricLine(
             startMs = 1_000,
             endMs = 5_000,
@@ -210,7 +211,13 @@ class AmllPreparedLyricsTest {
             words = listOf(LyricWord(1_000, 2_000, "멈춘"), LyricWord(2_000, 3_000, " 시간")),
             amllGeneratedRomanization = "meomchun sigan sok"
         )
-        val timeline = LyricsTimeline(lines = listOf(base))
+        val amllContext = TransliterationDisplayContext(
+            amllControlled = true,
+            amllRomanizationEnabled = true,
+            amllJapaneseRomanEnabled = true,
+            amllJapaneseDocument = false
+        )
+        val timeline = LyricsTimeline(lines = listOf(base), transliterationContext = amllContext)
         val both = resolveSeekbarLyricPreview(timeline, 1_500, MiniLyricsConfig(showTranslation = true, showTransliteration = true))
         assertEquals(listOf("멈춘 시간 속", "停下的时间里", "meomchun sigan sok"), both.rows.map { it.text })
         assertEquals(
@@ -226,12 +233,17 @@ class AmllPreparedLyricsTest {
         val onlyRoman = resolveSeekbarLyricPreview(timeline, 1_500, MiniLyricsConfig(showTranslation = false, showTransliteration = true))
         assertEquals(listOf("멈춘 시간 속", "meomchun sigan sok"), onlyRoman.rows.map { it.text })
 
-        // AMLL 没有生成结果时继续使用上游原始 transliteration，不留下空行。
+        // AMLL 来源下没有生成结果时不跨来源读取上游 transliteration，也不留下空行。
         val fallback = resolveSeekbarLyricPreview(
-            LyricsTimeline(lines = listOf(base.copy(amllGeneratedRomanization = null))),
+            LyricsTimeline(
+                lines = listOf(base.copy(amllGeneratedRomanization = null)),
+                transliterationContext = amllContext
+            ),
             1_500, MiniLyricsConfig(showTranslation = true, showTransliteration = true)
         )
-        assertEquals("raw phonetic", fallback.rows.last().text)
+        assertEquals(listOf("멈춘 시간 속", "停下的时间里"), fallback.rows.map { it.text })
+        assertTrue(fallback.rows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+        assertEquals("raw phonetic", base.transliteration)
     }
 
     @Test

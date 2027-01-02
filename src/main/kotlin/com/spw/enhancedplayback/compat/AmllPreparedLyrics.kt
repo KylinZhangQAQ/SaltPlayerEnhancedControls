@@ -40,14 +40,75 @@ data class AmllPreparedLyrics(
     val display: AmllDisplayState? = null
 )
 
-internal fun AmllPreparedLyrics?.toDisplayContext(): TransliterationDisplayContext {
-    val display = this?.display ?: return TransliterationDisplayContext()
+/**
+ * AMLL 是否启用与其当前曲目是否已完成准备是两件事：
+ * - READY：AMLL 已启用且当前曲目已有可用 prepared 文档；
+ * - LOADING：AMLL 已启用但尚未准备当前曲目，此时仍必须保持 AMLL 来源，只是不显示罗马音；
+ * - DISABLED：AMLL 未启用，进度条预览改由宿主原生来源负责。
+ */
+data class AmllSourceState(
+    val enabled: Boolean,
+    val prepared: AmllPreparedLyrics? = null
+)
+
+/** AMLL prepared 文档必须仍属于当前曲目；旧曲目文档即使晚到也只能返回 false。 */
+internal fun amllPreparedMatchesTrack(trackKey: String, trackId: String, path: String): Boolean {
+    val separator = trackKey.indexOf('|')
+    if (separator < 0) return false
+    val presentedId = trackKey.substring(0, separator)
+    val presentedPath = trackKey.substring(separator + 1)
+    if (trackId.isNotBlank() && presentedId.isNotBlank() && trackId != presentedId) return false
+    if (path.isNotBlank() && presentedPath.isNotBlank() &&
+        !path.trim().replace('\\', '/').equals(presentedPath.trim().replace('\\', '/'), ignoreCase = true)
+    ) {
+        return false
+    }
+    return (trackId.isNotBlank() && presentedId.isNotBlank()) ||
+        (path.isNotBlank() && presentedPath.isNotBlank())
+}
+
+internal fun AmllPreparedLyrics?.toDisplayContext(amllEnabled: Boolean = this != null): TransliterationDisplayContext {
+    if (!amllEnabled) return TransliterationDisplayContext()
+    val display = this?.display ?: return TransliterationDisplayContext(
+        amllControlled = true,
+        amllRomanizationEnabled = false,
+        amllJapaneseRomanEnabled = false,
+        amllJapaneseDocument = false
+    )
     return TransliterationDisplayContext(
         amllControlled = true,
         amllRomanizationEnabled = display.romanization,
         amllJapaneseRomanEnabled = display.japaneseShowRoman,
         amllJapaneseDocument = display.japaneseDocument
     )
+}
+
+/**
+ * 清除仅由 AMLL prepared 文档派生的字段，不改原文、翻译、逐字时间、上游 transliteration 或宿主字段。
+ * 来源切换到宿主或 AMLL 已启用但尚未准备时必须调用，防止旧 AMLL 数据因对象复用残留。
+ */
+internal fun clearAmllDerivedFields(lines: List<LyricLine>): List<LyricLine> {
+    if (lines.none {
+            it.amllGeneratedRomanization != null || it.amllRomanization != null ||
+                it.amllTranslation != null || it.amllRolesResolved
+        }
+    ) {
+        return lines
+    }
+    return lines.map { line ->
+        if (line.amllGeneratedRomanization == null && line.amllRomanization == null &&
+            line.amllTranslation == null && !line.amllRolesResolved
+        ) {
+            line
+        } else {
+            line.copy(
+                amllGeneratedRomanization = null,
+                amllRomanization = null,
+                amllTranslation = null,
+                amllRolesResolved = false
+            )
+        }
+    }
 }
 
 /**

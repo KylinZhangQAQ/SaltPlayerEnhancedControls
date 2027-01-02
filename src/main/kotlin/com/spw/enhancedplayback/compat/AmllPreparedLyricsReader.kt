@@ -2,6 +2,7 @@ package com.spw.enhancedplayback.compat
 
 import kotlinx.coroutines.flow.StateFlow
 import org.pf4j.PluginManager
+import org.pf4j.PluginState
 import java.lang.management.ManagementFactory
 import java.lang.ref.WeakReference
 import javax.management.ObjectName
@@ -26,24 +27,60 @@ internal object AmllPreparedLyricsReader {
     private var cachedDisplay: AmllDisplayState? = null
     private var cachedSnapshot: AmllPreparedLyrics? = null
 
-    fun readCurrent(
+    /**
+     * 同时返回 AMLL 是否启用与当前曲目 prepared 文档；两者不能再用可空 prepared 表示。
+     * AMLL 启用但当前曲目未准备/未生成时返回 enabled=true、prepared=null，调用方必须保持 AMLL 来源且不显示罗马音。
+     */
+    fun readSource(
         trackId: String,
         path: String,
         onFailure: (Throwable) -> Unit = {}
-    ): AmllPreparedLyrics? {
-        if (trackId.isBlank() && path.isBlank()) return null
+    ): AmllSourceState {
+        if (!isEnabled()) {
+            synchronized(lock) {
+                cachedRuntime = null
+                cachedDocument = null
+                cachedTrackKey = ""
+                cachedDisplay = null
+                cachedSnapshot = null
+            }
+            return AmllSourceState(enabled = false)
+        }
+        if (trackId.isBlank() && path.isBlank()) return AmllSourceState(enabled = true)
         val runtime = try {
-            resolveRuntime() ?: return null
+            resolveRuntime()
         } catch (failure: Throwable) {
             onFailure(failure)
-            return null
+            null
         }
-        return try {
+        if (runtime == null) {
+            // PF4J 仍为启用但 AMLL 运行实例尚未就绪：保持 AMLL 来源，本轮无罗马音可显示。
+            return AmllSourceState(enabled = isEnabled(), prepared = null)
+        }
+        val prepared = try {
             readRuntime(runtime, trackId, path, onFailure)
         } catch (failure: Throwable) {
             onFailure(failure)
             null
         }
+        return AmllSourceState(enabled = true, prepared = prepared)
+    }
+
+    fun readCurrent(
+        trackId: String,
+        path: String,
+        onFailure: (Throwable) -> Unit = {}
+    ): AmllPreparedLyrics? = readSource(trackId, path, onFailure).prepared
+
+    /**
+     * AMLL 启停以同一宿主 PF4J PluginManager 中的插件状态为主要依据；无法读取包装器时回退到
+     * TtmlReceiver MBean 协议是否注册且 Active。状态每轮只做只读查询，不额外启动高频线程。
+     */
+    fun isEnabled(): Boolean {
+        val stateName = runCatching {
+            resolvePf4jPluginManager()?.getPlugin(AMLL_PLUGIN_ID)?.pluginState?.name
+        }.getOrNull()
+        return resolveAmllEnabledState(stateName, isTtmlReceiverActive())
     }
 
     private fun resolveRuntime(): Any? {
@@ -71,12 +108,24 @@ internal object AmllPreparedLyricsReader {
      * PF4J 为每个插件创建隔离的 PluginClassLoader；从本插件同一个宿主 PluginManager 查询
      * AMLL 已加载的类加载器，避免依赖宿主全局 Class.forName 或线程上下文。
      */
-    private fun resolvePf4jPluginLoader(): ClassLoader? = runCatching {
+    private fun resolvePf4jPluginManager(): PluginManager? = runCatching {
         val ownLoader = AmllPreparedLyricsReader::class.java.classLoader
         val field = ownLoader.javaClass.getDeclaredField("pluginManager").apply { isAccessible = true }
-        val manager = field.get(ownLoader) as? PluginManager ?: return@runCatching null
+        field.get(ownLoader) as? PluginManager
+    }.getOrNull()
+
+    private fun resolvePf4jPluginLoader(): ClassLoader? = runCatching {
+        val manager = resolvePf4jPluginManager() ?: return@runCatching null
         manager.getPluginClassLoader(AMLL_PLUGIN_ID) ?: manager.getPlugin(AMLL_PLUGIN_ID)?.pluginClassLoader
     }.getOrNull()
+
+    private fun isTtmlReceiverActive(): Boolean = runCatching {
+        val server = ManagementFactory.getPlatformMBeanServer()
+        val name = ObjectName(TTML_RECEIVER)
+        server.isRegistered(name) &&
+            Integer.valueOf(1) == server.getAttribute(name, "ProtocolVersion") &&
+            java.lang.Boolean.TRUE == server.getAttribute(name, "Active")
+    }.getOrDefault(false)
 
     private fun readRuntime(
         runtime: Any,
@@ -88,7 +137,7 @@ internal object AmllPreparedLyricsReader {
             ?: error("AMLL presentation flow unavailable")
         val presentation = flow.value ?: return null
         val trackKey = presentation.callGetter("getTrackKey") as? String ?: return null
-        if (!identityMatches(trackKey, trackId, path)) return null
+        if (!amllPreparedMatchesTrack(trackKey, trackId, path)) return null
         val document = presentation.callGetter("getDocument") ?: return null
         val display = readDisplayState(runtime, document)
 
@@ -112,20 +161,6 @@ internal object AmllPreparedLyricsReader {
             cachedSnapshot = parsed
         }
         return parsed
-    }
-
-    private fun identityMatches(trackKey: String, trackId: String, path: String): Boolean {
-        val separator = trackKey.indexOf('|')
-        if (separator < 0) return false
-        val presentedId = trackKey.substring(0, separator)
-        val presentedPath = trackKey.substring(separator + 1)
-        if (trackId.isNotBlank() && presentedId.isNotBlank() && trackId != presentedId) return false
-        if (path.isNotBlank() && presentedPath.isNotBlank() &&
-            !path.trim().replace('\\', '/').equals(presentedPath.trim().replace('\\', '/'), ignoreCase = true)) {
-            return false
-        }
-        return (trackId.isNotBlank() && presentedId.isNotBlank()) ||
-            (path.isNotBlank() && presentedPath.isNotBlank())
     }
 
     /**
@@ -209,4 +244,15 @@ internal object AmllPreparedLyricsReader {
 
     private fun Any.callGetter(name: String): Any? =
         javaClass.getMethod(name).invoke(this)
+}
+
+/**
+ * PF4J 状态优先：STARTED 为运行中；RESOLVED/CREATED 为已加载待启动阶段，仍视为 AMLL 启用以避免
+ * 加载窗口回退到宿主来源；DISABLED/STOPPED/FAILED/UNLOADED 视为关闭。读取不到包装器时使用
+ * TtmlReceiver 的 Active 信号回退。
+ */
+internal fun resolveAmllEnabledState(pluginStateName: String?, ttmlReceiverActive: Boolean): Boolean = when (pluginStateName) {
+    PluginState.STARTED.name, PluginState.RESOLVED.name, PluginState.CREATED.name -> true
+    PluginState.DISABLED.name, PluginState.STOPPED.name, PluginState.FAILED.name, PluginState.UNLOADED.name -> false
+    else -> ttmlReceiverActive
 }

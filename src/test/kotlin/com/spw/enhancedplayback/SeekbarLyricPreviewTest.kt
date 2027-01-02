@@ -7,6 +7,8 @@ import androidx.compose.ui.unit.LayoutDirection
 import com.spw.enhancedplayback.compat.SpwLyricsJmxClient
 import com.spw.enhancedplayback.config.MiniLyricsConfig
 import com.spw.enhancedplayback.config.PlaybackMemoryConfig
+import com.spw.enhancedplayback.lyrics.HostNativeRuby
+import com.spw.enhancedplayback.lyrics.HostNativeRubySpan
 import com.spw.enhancedplayback.logger.PluginLogger
 import com.spw.enhancedplayback.lyrics.LyricLine
 import com.spw.enhancedplayback.lyrics.LyricPreviewRowKind
@@ -38,6 +40,9 @@ class SeekbarLyricPreviewTest {
         showTransliteration = true,
         wordByWordHighlight = true
     )
+
+    private fun hostRuby(text: String, reading: String) =
+        HostNativeRuby(text, listOf(HostNativeRubySpan(0, text.length, reading)))
 
     @Test
     fun `timeline lookup covers song start midpoint end gaps and lyric boundaries`() {
@@ -105,7 +110,8 @@ class SeekbarLyricPreviewTest {
             endMs = 5_000L,
             text = "夜に駆ける",
             translation = "奔向夜色",
-            transliteration = "Yoru ni Kakeru"
+            transliteration = "ignored upstream",
+            hostNativeRuby = hostRuby("夜に駆ける", "Yoru ni Kakeru")
         )
         val timeline = LyricsTimeline(lines = listOf(line))
 
@@ -145,7 +151,10 @@ class SeekbarLyricPreviewTest {
             resolveSeekbarLyricPreview(onlyTranslation, 1_500L, allVisible.copy(showTranslation = false)).rows.isEmpty()
         )
 
-        val onlyRoman = LyricsTimeline(lines = listOf(LyricLine(1_000, 3_000, "", transliteration = "méi yǒu")))
+        val onlyRoman = LyricsTimeline(lines = listOf(LyricLine(
+            1_000, 3_000, "", transliteration = "ignored upstream",
+            hostNativeRuby = hostRuby("嘿", "méi yǒu")
+        )))
         val romanRows = resolveSeekbarLyricPreview(onlyRoman, 1_500L, allVisible).rows
         assertEquals(listOf(LyricPreviewRowKind.TRANSLITERATION), romanRows.map { it.kind })
         assertEquals("méi yǒu", romanRows.single().text)
@@ -160,7 +169,10 @@ class SeekbarLyricPreviewTest {
             lines = listOf(
                 LyricLine(1_000, 5_000, "No translation here"),
                 LyricLine(5_000, 9_000, "Second line", translation = "第二行翻译"),
-                LyricLine(9_000, 13_000, "Third line", transliteration = "third roman")
+                LyricLine(
+                    9_000, 13_000, "Third line", transliteration = "ignored upstream",
+                    hostNativeRuby = hostRuby("Third line", "third roman")
+                )
             )
         )
         val first = resolveSeekbarLyricPreview(timeline, 2_000L, allVisible)
@@ -173,7 +185,7 @@ class SeekbarLyricPreviewTest {
     }
 
     @Test
-    fun `TTML explicit roles tolerate child timing differences and preserve secondary-only paragraphs`() {
+    fun `TTML explicit roles preserve parsed translation while preview never selects upstream transliteration`() {
         val ttml = """
             <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
               <body><div>
@@ -194,17 +206,19 @@ class SeekbarLyricPreviewTest {
         """.trimIndent()
         val parsed = LyricsParser.parseTtml(ttml)
         assertEquals(2, parsed.size)
+        assertEquals("ni hao", parsed.first().transliteration)
+        assertEquals("only roman", parsed.last().transliteration)
         val timeline = LyricsTimeline(lines = parsed)
 
-        // 译文/罗马音自己的子时间戳略晚于原文，但 XML 角色明确属于同一个 <p>，始终与原文绑定。
+        // 译文/上游音译的子时间戳略晚于原文，但 XML 角色明确属于同一个 <p>；译文保留，上游音译不再进入严格来源预览。
         val atEarly = resolveSeekbarLyricPreview(timeline, 10_500L, allVisible)
-        assertEquals(listOf("Hello world", "你好", "ni hao"), atEarly.rows.map { it.text })
+        assertEquals(listOf("Hello world", "你好"), atEarly.rows.map { it.text })
         val atLate = resolveSeekbarLyricPreview(timeline, 14_900L, allVisible)
-        assertEquals(listOf("Hello world", "你好", "ni hao"), atLate.rows.map { it.text })
+        assertEquals(listOf("Hello world", "你好"), atLate.rows.map { it.text })
 
         val romanOnly = resolveSeekbarLyricPreview(timeline, 20_500L, allVisible)
-        assertEquals(listOf(LyricPreviewRowKind.TRANSLITERATION), romanOnly.rows.map { it.kind })
-        assertEquals("only roman", romanOnly.rows.single().text)
+        assertFalse(romanOnly.hasLyrics)
+        assertTrue(romanOnly.rows.isEmpty())
     }
 
     @Test
@@ -216,13 +230,14 @@ class SeekbarLyricPreviewTest {
             [00:03.000]Plain LRC line
         """.trimIndent()
         val parsed = LyricsParser.parseLrc(spl)
+        assertEquals("ni hao", parsed.first().transliteration)
         val timeline = LyricsTimeline(lines = parsed)
         val rich = resolveSeekbarLyricPreview(timeline, 1_200L, allVisible)
-        assertEquals(listOf("Hello world", "你好", "ni hao"), rich.rows.map { it.text })
+        assertEquals(listOf("Hello world", "你好"), rich.rows.map { it.text })
         assertEquals(LyricPreviewRowKind.ORIGINAL, rich.rows[0].kind)
         assertEquals(0..4, rich.rows[0].highlightCharRange)
         assertNull(rich.rows[1].highlightCharRange)
-        assertNull(rich.rows[2].highlightCharRange)
+        assertTrue(rich.rows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
 
         val plain = resolveSeekbarLyricPreview(timeline, 3_500L, allVisible)
         assertEquals("Plain LRC line", plain.rows.single().text)
@@ -237,7 +252,8 @@ class SeekbarLyricPreviewTest {
             endMs = 15_000L,
             text = "Hello world",
             translation = "你好世界",
-            transliteration = "hello world roman",
+            transliteration = "ignored upstream",
+            hostNativeRuby = hostRuby("Hello world", "hello world roman"),
             words = listOf(
                 LyricWord(10_000L, 10_500L, "Hello"),
                 LyricWord(10_500L, 11_000L, "world")

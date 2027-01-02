@@ -509,7 +509,7 @@ class HostNativeRomanizationTest {
     }
 
     @Test
-    fun `host native takes precedence while AMLL and upstream remain independent fallbacks`() {
+    fun `AMLL source ignores host native and upstream while HOST source ignores AMLL fields`() {
         val original = "今日は晴れです"
         val base = LyricLine(
             1_000L, 5_000L, original,
@@ -523,141 +523,106 @@ class HostNativeRomanizationTest {
             amllControlled = true, amllRomanizationEnabled = true,
             amllJapaneseRomanEnabled = true, amllJapaneseDocument = true
         )
-        val amllOff = amllOn.copy(amllRomanizationEnabled = false)
+        val amllDisplayOff = amllOn.copy(amllRomanizationEnabled = false)
 
         val withAmll = preview(listOf(base), 2_000L, context = amllOn)
         assertEquals(
-            listOf(LyricPreviewRowKind.ORIGINAL, LyricPreviewRowKind.TRANSLATION, LyricPreviewRowKind.TRANSLITERATION),
-            withAmll.rows.map { it.kind }
+            listOf(original, "今天是晴天", "amll generated"),
+            withAmll.rows.map { it.text }
         )
-        // 宿主原生可用时与原生歌词区域保持一致，优先于 AMLL 生成/自带与源歌词显式罗马音。
-        assertEquals("kyouwaharedesu", withAmll.rows.last().text)
         assertEquals(1, withAmll.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
-        // 来源字段各自保留，不被宿主原生或另一个来源覆盖。
+        // AMLL 来源下宿主字段即使完整存在也完全不参与选择。
+        assertEquals(withAmll.rows, preview(listOf(base.copy(hostNativeRuby = null)), 2_000L, context = amllOn).rows)
+        assertEquals("amll authored", preview(listOf(base.copy(amllGeneratedRomanization = null)), 2_000L, context = amllOn).rows.last().text)
+
+        // AMLL 没有 generated/authored 时无罗马音，宿主原生和上游 transliteration 均不得补位。
+        val noAmllFields = base.copy(amllGeneratedRomanization = null, amllRomanization = null)
+        val noAmllRows = preview(listOf(noAmllFields), 2_000L, context = amllOn).rows
+        assertEquals(listOf(original, "今天是晴天"), noAmllRows.map { it.text })
+        assertTrue(noAmllRows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+
+        // AMLL 显示总闸关闭时不能回退宿主原生；插件本地总闸关闭时两类来源都不显示。
+        assertEquals(listOf(original, "今天是晴天"), preview(listOf(base), 2_000L, context = amllDisplayOff).rows.map { it.text })
+        assertEquals(
+            listOf(original, "今天是晴天"),
+            preview(listOf(base), 2_000L, allVisible.copy(showTransliteration = false), amllOn).rows.map { it.text }
+        )
+
+        // HOST_NATIVE 来源只取宿主原生；AMLL 字段和上游字段都不能参与。
+        val hostRows = preview(listOf(base), 2_000L, context = TransliterationDisplayContext()).rows
+        assertEquals(listOf(original, "今天是晴天", "kyouwaharedesu"), hostRows.map { it.text })
+        val hostMissing = base.copy(hostNativeRuby = null)
+        val hostMissingRows = preview(listOf(hostMissing), 2_000L, context = TransliterationDisplayContext()).rows
+        assertEquals(listOf(original, "今天是晴天"), hostMissingRows.map { it.text })
+        assertTrue(hostMissingRows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+        assertEquals(
+            listOf(original, "今天是晴天"),
+            preview(listOf(base), 2_000L, allVisible.copy(showTransliteration = false), TransliterationDisplayContext()).rows.map { it.text }
+        )
         assertEquals("amll generated", base.amllGeneratedRomanization)
         assertEquals("amll authored", base.amllRomanization)
         assertEquals("raw upstream", base.transliteration)
         assertEquals(hostRuby(original), base.hostNativeRuby)
-
-        // 宿主原生由插件自己的罗马音开关与宿主模式决定，不受 AMLL 总闸影响。
-        val amllHidden = preview(listOf(base), 2_000L, context = amllOff)
-        assertEquals(
-            listOf("今日は晴れです", "今天是晴天", "kyouwaharedesu"),
-            amllHidden.rows.map { it.text }
-        )
-        assertEquals(1, amllHidden.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
-
-        // 宿主原生缺失（宿主关闭/不可用/不匹配）时，原有 AMLL 同步优先级保持不变：
-        // generated → AMLL 自带 → 上游显式 transliteration，绝不被宿主字段覆盖或重复。
-        val amllOnly = base.copy(hostNativeRuby = null)
-        assertEquals("amll generated", preview(listOf(amllOnly), 2_000L, context = amllOn).rows.last().text)
-        val authoredOnly = amllOnly.copy(amllGeneratedRomanization = null)
-        assertEquals("amll authored", preview(listOf(authoredOnly), 2_000L, context = amllOn).rows.last().text)
-        val rawOnly = authoredOnly.copy(amllRomanization = null)
-        assertEquals("raw upstream", preview(listOf(rawOnly), 2_000L, context = amllOn).rows.last().text)
-        assertTrue(preview(listOf(authoredOnly), 2_000L, context = amllOff).rows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
-        assertTrue(preview(listOf(rawOnly), 2_000L, context = amllOff).rows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
-
-        // 宿主原生没有 AMLL/上游数据时独立展示，且仍只有一行罗马音。
-        val hostOnly = base.copy(amllGeneratedRomanization = null, amllRomanization = null, transliteration = null)
-        val hostOnlyRows = preview(listOf(hostOnly), 2_000L, context = amllOff).rows
-        assertEquals(listOf("今日は晴れです", "今天是晴天", "kyouwaharedesu"), hostOnlyRows.map { it.text })
-        assertEquals(1, hostOnlyRows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
-
-        // 插件自己的罗马音开关同时关闭 AMLL 与宿主原生结果，只保留原文与翻译。
-        val pluginOff = preview(listOf(base), 2_000L, allVisible.copy(showTransliteration = false), amllOn)
-        assertEquals(listOf("今日は晴れです", "今天是晴天"), pluginOff.rows.map { it.text })
-        assertTrue(preview(listOf(amllOnly), 2_000L, allVisible.copy(showTransliteration = false), amllOn).rows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
     }
 
     @Test
-    fun `source matrix native AMLL SPW combinations stay separated and never duplicate romanization`() {
+    fun `source matrix keeps AMLL and host native mutually exclusive while SPW translation stays available`() {
         val original = "今日は晴れです"
         val native = hostRuby(original)
+        val amllOn = TransliterationDisplayContext(
+            amllControlled = true, amllRomanizationEnabled = true,
+            amllJapaneseRomanEnabled = true, amllJapaneseDocument = true
+        )
 
-        // A：仅宿主原生（AMLL、SPW-Lyrics 均关闭）→ 原文 + 宿主罗马音。
+        // A：仅宿主原生（AMLL 关闭、宿主 On）→ 原文 + 宿主罗马音。
         val onlyNative = LyricLine(1_000L, 5_000L, original, hostNativeRuby = native)
         assertEquals(
             listOf(original, "kyouwaharedesu"),
             preview(listOf(onlyNative), 2_000L, context = TransliterationDisplayContext()).rows.map { it.text }
         )
-        // B：全部注音来源关闭/缺失 → 纯原文正常显示，无空白罗马音行。
-        val neither = LyricLine(1_000L, 5_000L, original)
-        assertEquals(listOf(original), preview(listOf(neither), 2_000L).rows.map { it.text })
+        // B：宿主关闭/缺失且 AMLL 关闭 → 原文 + 翻译，无宿主/上游跨来源补位。
+        val neither = LyricLine(1_000L, 5_000L, original, translation = "今天是晴天", transliteration = "spw upstream roman")
+        assertEquals(
+            listOf(original, "今天是晴天"),
+            preview(listOf(neither), 2_000L, context = TransliterationDisplayContext()).rows.map { it.text }
+        )
 
-        // C：AMLL + 原生，无 SPW-Lyrics。AMLL 字段与宿主字段分别保留；宿主原生优先且只有一行罗马音。
+        // C：AMLL + 宿主同时存在 → 只显示 AMLL generated；宿主字段保留但不参与。
         val withAmll = LyricLine(
             1_000L, 5_000L, original,
             translation = "今天是晴天",
+            transliteration = "spw upstream roman",
             amllGeneratedRomanization = "amll generated",
             amllRomanization = "amll authored",
             hostNativeRuby = native
         )
-        val amllOn = TransliterationDisplayContext(
-            amllControlled = true, amllRomanizationEnabled = true,
-            amllJapaneseRomanEnabled = true, amllJapaneseDocument = true
-        )
         val comboAmll = preview(listOf(withAmll), 2_000L, context = amllOn)
-        assertEquals(
-            listOf(original, "今天是晴天", "kyouwaharedesu"),
-            comboAmll.rows.map { it.text }
-        )
+        assertEquals(listOf(original, "今天是晴天", "amll generated"), comboAmll.rows.map { it.text })
         assertEquals(1, comboAmll.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+
+        // D：AMLL 启用但没有任何 AMLL 罗马音，即使宿主完整生成也不得显示宿主结果。
+        val amllNoRoman = withAmll.copy(amllGeneratedRomanization = null, amllRomanization = null)
+        val noRomanRows = preview(listOf(amllNoRoman), 2_000L, context = amllOn).rows
+        assertEquals(listOf(original, "今天是晴天"), noRomanRows.map { it.text })
+        assertTrue(noRomanRows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+        assertEquals(native, amllNoRoman.hostNativeRuby)
+        assertEquals("spw upstream roman", amllNoRoman.transliteration)
+
+        // E：AMLL 关闭（宿主 On）→ 只显示宿主原生；AMLL/SPW 上游字段保留但不参与。
+        val comboSpw = preview(listOf(withAmll), 2_000L, context = TransliterationDisplayContext())
+        assertEquals(listOf(original, "今天是晴天", "kyouwaharedesu"), comboSpw.rows.map { it.text })
+        assertEquals(1, comboSpw.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+        assertEquals("今天是晴天", withAmll.translation)
+        assertEquals("spw upstream roman", withAmll.transliteration)
         assertEquals("amll generated", withAmll.amllGeneratedRomanization)
         assertEquals("amll authored", withAmll.amllRomanization)
         assertEquals(native, withAmll.hostNativeRuby)
-        // AMLL 自身注音在原生缺失时仍正常显示。
-        assertEquals(
-            "amll generated",
-            preview(listOf(withAmll.copy(hostNativeRuby = null)), 2_000L, context = amllOn).rows.last().text
-        )
 
-        // D：SPW-Lyrics 显式翻译/罗马音 + 原生，无 AMLL。SPW 字段保留；宿主原生优先、可回退 SPW 原文轨道。
-        val withSpw = LyricLine(
-            1_000L, 5_000L, original,
-            translation = "今天是晴天",
-            transliteration = "spw upstream roman",
-            hostNativeRuby = native
-        )
-        val comboSpw = preview(listOf(withSpw), 2_000L)
-        assertEquals(
-            listOf(original, "今天是晴天", "kyouwaharedesu"),
-            comboSpw.rows.map { it.text }
-        )
-        assertEquals(withSpw.translation, "今天是晴天")
-        assertEquals(withSpw.transliteration, "spw upstream roman")
-        assertEquals(1, comboSpw.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
-        val spwOnly = withSpw.copy(hostNativeRuby = null)
-        assertEquals(
-            listOf(original, "今天是晴天", "spw upstream roman"),
-            preview(listOf(spwOnly), 2_000L, context = TransliterationDisplayContext()).rows.map { it.text }
-        )
-
-        // E：AMLL + SPW-Lyrics + 原生同时存在。只输出一行宿主原生罗马音，AMLL/SPW 字段互不覆盖、不重复。
-        val all = withSpw.copy(
-            amllGeneratedRomanization = "amll generated",
-            amllRomanization = "amll authored"
-        )
-        val comboAll = preview(listOf(all), 2_000L, context = amllOn)
-        assertEquals(
-            listOf(original, "今天是晴天", "kyouwaharedesu"),
-            comboAll.rows.map { it.text }
-        )
-        assertEquals(1, comboAll.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
-        assertEquals("amll generated", all.amllGeneratedRomanization)
-        assertEquals("amll authored", all.amllRomanization)
-        assertEquals("spw upstream roman", all.transliteration)
-        assertEquals(native, all.hostNativeRuby)
-        // 宿主关闭（hostNativeRuby=null）后按既有 AMLL > SPW 上游优先级回退，仍只有一行。
-        assertEquals(
-            "amll generated",
-            preview(listOf(all.copy(hostNativeRuby = null)), 2_000L, context = amllOn).rows.last().text
-        )
-        val noAmllFields = all.copy(hostNativeRuby = null, amllGeneratedRomanization = null, amllRomanization = null)
-        assertEquals(
-            "spw upstream roman",
-            preview(listOf(noAmllFields), 2_000L, context = amllOn).rows.last().text
-        )
+        // F：AMLL 关闭且宿主无读音 → 仅原文/翻译，AMLL 与宿主/上游均不残留。
+        val hostOff = withAmll.copy(hostNativeRuby = null)
+        val hostOffRows = preview(listOf(hostOff), 2_000L, context = TransliterationDisplayContext()).rows
+        assertEquals(listOf(original, "今天是晴天"), hostOffRows.map { it.text })
+        assertTrue(hostOffRows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
     }
 
     @Test

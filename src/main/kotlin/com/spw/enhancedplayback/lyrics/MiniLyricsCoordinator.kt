@@ -3,9 +3,12 @@ package com.spw.enhancedplayback.lyrics
 import com.spw.enhancedplayback.compat.SpwLyricsJmxClient
 import com.spw.enhancedplayback.compat.AmllPreparedLyrics
 import com.spw.enhancedplayback.compat.AmllPreparedLyricsReader
+import com.spw.enhancedplayback.compat.AmllSourceState
+import com.spw.enhancedplayback.compat.amllPreparedMatchesTrack
 import com.spw.enhancedplayback.compat.HostNativeRomanizationReader
 import com.spw.enhancedplayback.compat.HostNativeRomanizationSnapshot
 import com.spw.enhancedplayback.compat.attachHostNativeRuby
+import com.spw.enhancedplayback.compat.clearAmllDerivedFields
 import com.spw.enhancedplayback.compat.describeHostNativeRomanizationFailure
 import com.spw.enhancedplayback.compat.attachAmllGeneratedRomanizations
 import com.spw.enhancedplayback.compat.applySpwStructuredRoles
@@ -35,7 +38,8 @@ class MiniLyricsCoordinator(
     private val configProvider: () -> MiniLyricsConfig,
     private val jmxReader: () -> SpwLyricsJmxClient.Snapshot? = { SpwLyricsJmxClient.readSnapshot() },
     private val amllPreparedProvider: ((TrackInfo) -> AmllPreparedLyrics?)? = null,
-    private val hostNativeRomanizationProvider: (() -> HostNativeRomanizationSnapshot?)? = null
+    private val hostNativeRomanizationProvider: (() -> HostNativeRomanizationSnapshot?)? = null,
+    private val amllEnabledProvider: (() -> Boolean)? = null
 ) : AutoCloseable {
 
     private val _state = MutableStateFlow(ActiveLyricsState())
@@ -63,7 +67,10 @@ class MiniLyricsCoordinator(
     private var lastAmllRawLines: List<LyricLine>? = null
     private var lastAmllPrepared: AmllPreparedLyrics? = null
     private var lastAmllEnrichedLines: List<LyricLine>? = null
+    private var lastAmllSourceEnabled: Boolean? = null
     private var lastHostNativeSnapshot: HostNativeRomanizationSnapshot? = null
+    private var lastRomanizationSource: RomanizationSource? = null
+    private var romanizationSourceGeneration: Long = 0L
     private var lastHostNativeFailureWarnKey: String? = null
     private var lastTransliterationContext: TransliterationDisplayContext = TransliterationDisplayContext()
 
@@ -116,6 +123,10 @@ class MiniLyricsCoordinator(
             lastJmxRevision = -1L
             lastHostRawSize = -1
             lastHostFirstText = ""
+            lastAmllRawLines = null
+            lastAmllPrepared = null
+            lastAmllEnrichedLines = null
+            lastAmllSourceEnabled = null
             lastHostNativeSnapshot = null
             lastTransliterationContext = TransliterationDisplayContext()
             _state.value = ActiveLyricsState(trackKey = trackKey)
@@ -303,40 +314,72 @@ class MiniLyricsCoordinator(
         sourceKind: LyricsSourceKind
     ): List<LyricLine> {
         var preparedForTick: AmllPreparedLyrics? = null
+        var romanizationSource = lastRomanizationSource ?: RomanizationSource.HOST_NATIVE
         val enrichedLines = if (lines.isEmpty()) {
+            lastAmllRawLines = null
+            lastAmllPrepared = null
+            lastAmllEnrichedLines = null
+            lastAmllSourceEnabled = null
             lastHostNativeSnapshot = null
             lines
         } else {
             val track = playbackHub.currentTrack.value
-            val prepared = if (track.stableKey == trackKey) {
-                readAmllPrepared(track)
+            val amllSource = if (track.stableKey == trackKey) {
+                readAmllSource(track)
             } else {
-                null
+                AmllSourceState(enabled = false)
             }
-            val hostNativeSnapshot = if (track.stableKey == trackKey) {
+            val amllEnabled = amllSource.enabled
+            val prepared = if (amllEnabled) amllSource.prepared else null
+            val hostNativeSnapshot = if (!amllEnabled && track.stableKey == trackKey) {
                 readHostNativeRomanization()
             } else {
                 null
             }
+            romanizationSource = if (amllEnabled) RomanizationSource.AMLL else RomanizationSource.HOST_NATIVE
+            if (lastRomanizationSource != romanizationSource) {
+                romanizationSourceGeneration++
+                lastRomanizationSource = romanizationSource
+                logger.info(
+                    TAG,
+                    "罗马音来源切换: source=${romanizationSource.name}, amllEnabled=$amllEnabled, " +
+                        "generation=$romanizationSourceGeneration, trackKey=$trackKey"
+                )
+            }
             preparedForTick = prepared
             if (lastAmllRawLines === lines && lastAmllPrepared === prepared &&
+                lastAmllSourceEnabled == amllEnabled &&
+                lastRomanizationSource == romanizationSource &&
                 lastHostNativeSnapshot == hostNativeSnapshot) {
                 lastAmllEnrichedLines ?: lines
             } else {
-                val amllEnriched = attachAmllGeneratedRomanizations(lines, prepared)
-                attachHostNativeRuby(amllEnriched, hostNativeSnapshot).also { enriched ->
+                // 每次来源重建都先清除旧 AMLL 派生字段，再只附加当前来源允许的数据。
+                val cleared = clearAmllDerivedFields(lines)
+                val amllEnriched = if (amllEnabled) {
+                    attachAmllGeneratedRomanizations(cleared, prepared)
+                } else {
+                    cleared
+                }
+                val sourceEnriched = if (amllEnabled) {
+                    // AMLL 来源下不读取宿主快照，并显式清除原始行可能残留的宿主字段。
+                    attachHostNativeRuby(amllEnriched, null)
+                } else {
+                    attachHostNativeRuby(amllEnriched, hostNativeSnapshot)
+                }
+                sourceEnriched.also { enriched ->
                     lastAmllRawLines = lines
                     lastAmllPrepared = prepared
+                    lastAmllSourceEnabled = amllEnabled
                     lastHostNativeSnapshot = hostNativeSnapshot
                     lastAmllEnrichedLines = enriched
                 }
             }
         }
-        val transliterationContext = preparedForTick.toDisplayContext()
+        val transliterationContext = preparedForTick.toDisplayContext(romanizationSource == RomanizationSource.AMLL)
         lastTransliterationContext = transliterationContext
         val prev = _previewTimeline.value
         if (prev.trackKey == trackKey && prev.offsetMs == offsetMs && prev.sourceKind == sourceKind &&
-            prev.transliterationContext == transliterationContext &&
+            prev.transliterationContext == transliterationContext && prev.romanizationSource == romanizationSource &&
             (prev.lines === enrichedLines || prev.lines == enrichedLines)) {
             return enrichedLines
         }
@@ -367,24 +410,34 @@ class MiniLyricsCoordinator(
             lines = enrichedLines,
             offsetMs = offsetMs,
             sourceKind = sourceKind,
-            transliterationContext = transliterationContext
+            transliterationContext = transliterationContext,
+            romanizationSource = romanizationSource
         )
         return enrichedLines
     }
 
-    private fun readAmllPrepared(track: TrackInfo): AmllPreparedLyrics? {
-        amllPreparedProvider?.let { provider ->
-            return runCatching { provider(track) }.getOrNull()
+    private fun readAmllSource(track: TrackInfo): AmllSourceState {
+        if (amllPreparedProvider == null && amllEnabledProvider == null) {
+            return AmllPreparedLyricsReader.readSource(track.id, track.path) { failure ->
+                logger.logSampled(
+                    sampleKey = "amll_prepared_read",
+                    minIntervalMs = 30_000L,
+                    level = LogLevel.WARN,
+                    tag = TAG,
+                    message = "AMLL 自动注音只读兼容不可用，保留当前来源的原文/翻译: " +
+                        "${failure.javaClass.simpleName}: ${failure.message}"
+                )
+            }
         }
-        return AmllPreparedLyricsReader.readCurrent(track.id, track.path) { failure ->
-            logger.logSampled(
-                sampleKey = "amll_prepared_read",
-                minIntervalMs = 30_000L,
-                level = LogLevel.WARN,
-                tag = TAG,
-                message = "AMLL 自动注音只读兼容不可用，保留 SPW Lyrics 数据: ${failure.javaClass.simpleName}: ${failure.message}"
-            )
+        val explicitlyEnabled = amllEnabledProvider?.let { provider ->
+            runCatching { provider() }.getOrDefault(false)
         }
+        if (explicitlyEnabled == false) return AmllSourceState(enabled = false)
+        val prepared = amllPreparedProvider?.let { provider ->
+            runCatching { provider(track) }.getOrNull()
+        }?.takeIf { amllPreparedMatchesTrack(it.trackKey, track.id, track.path) }
+        val enabled = explicitlyEnabled ?: (prepared != null)
+        return AmllSourceState(enabled = enabled, prepared = prepared.takeIf { enabled })
     }
 
     private fun readHostNativeRomanization(): HostNativeRomanizationSnapshot? {

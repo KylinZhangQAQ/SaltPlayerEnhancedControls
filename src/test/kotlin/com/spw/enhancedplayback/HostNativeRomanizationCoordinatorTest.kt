@@ -13,6 +13,7 @@ import com.spw.enhancedplayback.logger.PluginLogger
 import com.spw.enhancedplayback.lyrics.HostNativeRubySpan
 import com.spw.enhancedplayback.lyrics.LyricPreviewRowKind
 import com.spw.enhancedplayback.lyrics.MiniLyricsCoordinator
+import com.spw.enhancedplayback.lyrics.RomanizationSource
 import com.spw.enhancedplayback.lyrics.flattenHostNativeRuby
 import com.spw.enhancedplayback.lyrics.resolveSeekbarLyricPreview
 import com.spw.enhancedplayback.playback.PlaybackMemoryManager
@@ -249,7 +250,7 @@ class HostNativeRomanizationCoordinatorTest {
     }
 
     @Test
-    fun `coordinator prefers host native while AMLL stays intact and serves as fallback without duplicate rows`(
+    fun `coordinator keeps AMLL source exclusive while enabled and switches to host only after disable`(
         @TempDir tempDir: Path
     ) {
         val logger = PluginLogger(tempDir.resolve("logs"))
@@ -280,12 +281,14 @@ class HostNativeRomanizationCoordinatorTest {
         var prepared: AmllPreparedLyrics? = amllDoc(globalOn = true)
         var hostSnapshot: HostNativeRomanizationSnapshot? =
             snapshot("On", 10_000L to original, 20_000L to "ありがとう")
+        var amllEnabled = true
         val coordinator = MiniLyricsCoordinator(
             playbackHub = hub, logger = logger,
             configProvider = { cfg },
             jmxReader = { jmx() },
             amllPreparedProvider = { prepared },
-            hostNativeRomanizationProvider = { hostSnapshot }
+            hostNativeRomanizationProvider = { hostSnapshot },
+            amllEnabledProvider = { amllEnabled }
         )
         try {
             trackFlow.value = TrackInfo(id = "t1", title = "Song", artist = "Artist", durationMs = 200_000L)
@@ -293,20 +296,21 @@ class HostNativeRomanizationCoordinatorTest {
             coordinator.tick()
             var timeline = coordinator.previewTimeline.value
             var first = timeline.lines.first { it.startMs == 10_000L }
-            // 两个来源同时保留在行上，互不覆盖。
+            // AMLL 来源下只附加 AMLL 派生字段，宿主快照不注入，即使宿主两行都已有完整 ruby。
             assertEquals("amll generated", first.amllGeneratedRomanization)
             assertEquals("amll authored", first.amllRomanization)
-            assertEquals("kyouwaharedesu", flattenHostNativeRuby(first.hostNativeRuby))
+            assertNull(first.hostNativeRuby)
+            assertEquals(RomanizationSource.AMLL, timeline.romanizationSource)
             var preview = resolveSeekbarLyricPreview(timeline, 11_000L, cfg)
             assertEquals(
-                listOf("今日は晴れです", "今天是晴天", "kyouwaharedesu"),
+                listOf("今日は晴れです", "今天是晴天", "amll generated"),
                 preview.rows.map { it.text }
             )
             assertEquals(1, preview.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
 
-            // 第二行没有 AMLL 文档，仍由宿主原生独立补位。
+            // 第二行没有 AMLL 罗马音，不得由宿主原生补位。
             val secondPreview = resolveSeekbarLyricPreview(timeline, 21_000L, cfg)
-            assertEquals(listOf("ありがとう", "谢谢", "arigatou"), secondPreview.rows.map { it.text })
+            assertEquals(listOf("ありがとう", "谢谢"), secondPreview.rows.map { it.text })
 
             // 宿主关闭注音、AMLL 总开关开启：宿主原生被清空，预览回退到既有 AMLL 同步结果。
             hostSnapshot = snapshot("Off")
@@ -321,8 +325,9 @@ class HostNativeRomanizationCoordinatorTest {
             assertEquals(1, preview.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
             assertEquals(listOf("ありがとう", "谢谢"), resolveSeekbarLyricPreview(timeline, 21_000L, cfg).rows.map { it.text })
 
-            // 宿主关闭且 AMLL 总开关关闭：AMLL 字段仍保留但不显示，无宿主/源歌词罗马音可显示。
+            // AMLL 总开关关闭但 AMLL 仍启用：AMLL 字段保留但不显示；宿主即使开启也不得补位。
             prepared = amllDoc(globalOn = false)
+            hostSnapshot = snapshot("On", 10_000L to original, 20_000L to "ありがとう")
             coordinator.tick()
             timeline = coordinator.previewTimeline.value
             first = timeline.lines.first { it.startMs == 10_000L }
@@ -331,32 +336,77 @@ class HostNativeRomanizationCoordinatorTest {
             assertNull(first.hostNativeRuby)
             preview = resolveSeekbarLyricPreview(timeline, 11_000L, cfg)
             assertEquals(listOf("今日は晴れです", "今天是晴天"), preview.rows.map { it.text })
+            assertEquals(listOf("ありがとう", "谢谢"), resolveSeekbarLyricPreview(timeline, 21_000L, cfg).rows.map { it.text })
 
-            // 宿主重新开启而 AMLL 仍关闭：宿主原生独立显示，并保留已同步的 AMLL 字段。
-            hostSnapshot = snapshot("On", 10_000L to original, 20_000L to "ありがとう")
-            coordinator.tick()
-            timeline = coordinator.previewTimeline.value
-            first = timeline.lines.first { it.startMs == 10_000L }
-            assertEquals("amll generated", first.amllGeneratedRomanization)
-            assertEquals("amll authored", first.amllRomanization)
-            assertEquals(hostSpans(original), first.hostNativeRuby?.spans)
-            preview = resolveSeekbarLyricPreview(timeline, 11_000L, cfg)
-            assertEquals(
-                listOf("今日は晴れです", "今天是晴天", "kyouwaharedesu"),
-                preview.rows.map { it.text }
-            )
-            assertEquals(1, preview.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
-
-            // 重新开启 AMLL 总开关：宿主原生仍优先，AMLL 结果完整保留但不重复追加第二行罗马音。
+            // 重新开启 AMLL 总闸：AMLL 自己恢复，宿主原生字段仍未注入。
             prepared = amllDoc(globalOn = true)
             coordinator.tick()
             timeline = coordinator.previewTimeline.value
             first = timeline.lines.first { it.startMs == 10_000L }
             assertEquals("amll generated", first.amllGeneratedRomanization)
             assertEquals("amll authored", first.amllRomanization)
+            assertNull(first.hostNativeRuby)
             preview = resolveSeekbarLyricPreview(timeline, 11_000L, cfg)
-            assertEquals("kyouwaharedesu", preview.rows.last().text)
+            assertEquals(listOf("今日は晴れです", "今天是晴天", "amll generated"), preview.rows.map { it.text })
             assertEquals(1, preview.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+            assertEquals(listOf("ありがとう", "谢谢"), resolveSeekbarLyricPreview(timeline, 21_000L, cfg).rows.map { it.text })
+
+            // AMLL 运行时关闭：同一首歌曲立即切回宿主来源，旧 AMLL 派生字段全部清除。
+            amllEnabled = false
+            coordinator.tick()
+            timeline = coordinator.previewTimeline.value
+            first = timeline.lines.first { it.startMs == 10_000L }
+            assertEquals(RomanizationSource.HOST_NATIVE, timeline.romanizationSource)
+            assertNull(first.amllGeneratedRomanization)
+            assertNull(first.amllRomanization)
+            assertFalse(first.amllRolesResolved)
+            assertEquals("kyouwaharedesu", flattenHostNativeRuby(first.hostNativeRuby))
+            preview = resolveSeekbarLyricPreview(timeline, 11_000L, cfg)
+            assertEquals(listOf("今日は晴れです", "今天是晴天", "kyouwaharedesu"), preview.rows.map { it.text })
+            assertEquals(1, preview.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+            assertEquals(
+                listOf("ありがとう", "谢谢", "arigatou"),
+                resolveSeekbarLyricPreview(timeline, 21_000L, cfg).rows.map { it.text }
+            )
+
+            // AMLL 关闭且宿主关闭：不显示任何自动罗马音，原文/翻译保留。
+            hostSnapshot = snapshot("Off")
+            coordinator.tick()
+            timeline = coordinator.previewTimeline.value
+            preview = resolveSeekbarLyricPreview(timeline, 11_000L, cfg)
+            assertEquals(listOf("今日は晴れです", "今天是晴天"), preview.rows.map { it.text })
+            assertTrue(preview.rows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+
+            // AMLL 重新开启（宿主仍 On）：AMLL 自己的读音立即恢复，宿主字段保持空。
+            hostSnapshot = snapshot("On", 10_000L to original, 20_000L to "ありがとう")
+            amllEnabled = true
+            coordinator.tick()
+            timeline = coordinator.previewTimeline.value
+            first = timeline.lines.first { it.startMs == 10_000L }
+            assertEquals(RomanizationSource.AMLL, timeline.romanizationSource)
+            assertEquals("amll generated", first.amllGeneratedRomanization)
+            assertNull(first.hostNativeRuby)
+            assertEquals(
+                listOf("今日は晴れです", "今天是晴天", "amll generated"),
+                resolveSeekbarLyricPreview(timeline, 11_000L, cfg).rows.map { it.text }
+            )
+            assertEquals(listOf("ありがとう", "谢谢"), resolveSeekbarLyricPreview(timeline, 21_000L, cfg).rows.map { it.text })
+
+            // AMLL 启用但当前曲目尚未准备/自动识别无结果：保持 AMLL 来源且完全无罗马音，即使宿主 On。
+            prepared = null
+            coordinator.tick()
+            timeline = coordinator.previewTimeline.value
+            first = timeline.lines.first { it.startMs == 10_000L }
+            assertEquals(RomanizationSource.AMLL, timeline.romanizationSource)
+            assertTrue(timeline.transliterationContext.amllControlled)
+            assertNull(first.amllGeneratedRomanization)
+            assertNull(first.amllRomanization)
+            assertNull(first.hostNativeRuby)
+            assertEquals(
+                listOf("今日は晴れです", "今天是晴天"),
+                resolveSeekbarLyricPreview(timeline, 11_000L, cfg).rows.map { it.text }
+            )
+            assertEquals(listOf("ありがとう", "谢谢"), resolveSeekbarLyricPreview(timeline, 21_000L, cfg).rows.map { it.text })
         } finally {
             coordinator.close()
             hub.close()
@@ -366,7 +416,7 @@ class HostNativeRomanizationCoordinatorTest {
     }
 
     @Test
-    fun `host native read failure warns once without leaking host message and keeps AMLL fallback intact`(
+    fun `host native read failure warns once without leaking host message while AMLL source is disabled`(
         @TempDir tempDir: Path
     ) {
         val logger = PluginLogger(tempDir.resolve("logs"))
@@ -399,6 +449,7 @@ class HostNativeRomanizationCoordinatorTest {
             configProvider = { cfg },
             jmxReader = { jmx() },
             amllPreparedProvider = { prepared },
+            amllEnabledProvider = { false },
             hostNativeRomanizationProvider = {
                 if (fail) {
                     throw InvocationTargetException(IllegalStateException("sensitive host message"))
@@ -413,8 +464,9 @@ class HostNativeRomanizationCoordinatorTest {
             coordinator.tick()
             var timeline = coordinator.previewTimeline.value
             assertNull(timeline.lines.first { it.startMs == 10_000L }.hostNativeRuby)
+            assertNull(timeline.lines.first { it.startMs == 10_000L }.amllGeneratedRomanization)
             assertEquals(
-                listOf("今日は晴れです", "今天是晴天", "amll generated"),
+                listOf("今日は晴れです", "今天是晴天"),
                 resolveSeekbarLyricPreview(timeline, 11_000L, cfg).rows.map { it.text }
             )
 
@@ -427,7 +479,21 @@ class HostNativeRomanizationCoordinatorTest {
             )
 
             logger.flush()
-            val logText = Files.readString(logger.logFilePath, StandardCharsets.UTF_8)
+            var logText = if (Files.exists(logger.logFilePath)) {
+                Files.readString(logger.logFilePath, StandardCharsets.UTF_8)
+            } else {
+                ""
+            }
+            val logDeadline = System.nanoTime() + 2_000_000_000L
+            while (!logText.contains("宿主原生罗马音只读兼容不可用，保留 AMLL/上游歌词数据:") &&
+                System.nanoTime() < logDeadline
+            ) {
+                Thread.sleep(10L)
+                logger.flush()
+                if (Files.exists(logger.logFilePath)) {
+                    logText = Files.readString(logger.logFilePath, StandardCharsets.UTF_8)
+                }
+            }
             assertEquals(
                 1,
                 logText.split("宿主原生罗马音只读兼容不可用，保留 AMLL/上游歌词数据:").size - 1

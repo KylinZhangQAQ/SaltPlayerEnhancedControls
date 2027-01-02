@@ -49,6 +49,15 @@ enum class LyricsSourceKind {
     NONE
 }
 
+/**
+ * 进度条预览当前的罗马音来源。来源由 AMLL 是否启用决定，区别于文本/翻译/逐字来源；
+ * 两个来源互斥，不允许在 AMLL 来源下用宿主原生读音补全，也不允许宿主来源读取 AMLL 派生数据。
+ */
+enum class RomanizationSource {
+    AMLL,
+    HOST_NATIVE
+}
+
 data class ActiveLyricsState(
     val trackKey: String = "",
     val sourceKind: LyricsSourceKind = LyricsSourceKind.NONE,
@@ -70,5 +79,7 @@ data class LyricsTimeline(
     val lines: List<LyricLine> = emptyList(),
     val offsetMs: Long = 0L,
     val sourceKind: LyricsSourceKind = LyricsSourceKind.NONE,
-    val transliterationContext: TransliterationDisplayContext = TransliterationDisplayContext()
+    val transliterationContext: TransliterationDisplayContext = TransliterationDisplayContext(),
+    val romanizationSource: RomanizationSource =
+        if (transliterationContext.amllControlled) RomanizationSource.AMLL else RomanizationSource.HOST_NATIVE
 )

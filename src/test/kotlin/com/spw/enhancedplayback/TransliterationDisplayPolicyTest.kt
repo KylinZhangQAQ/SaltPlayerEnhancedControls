@@ -10,6 +10,8 @@ import com.spw.enhancedplayback.compat.flattenAmllGeneratedRomanization
 import com.spw.enhancedplayback.config.LyricAnimationType
 import com.spw.enhancedplayback.config.MiniLyricsConfig
 import com.spw.enhancedplayback.lyrics.ActiveLyricsState
+import com.spw.enhancedplayback.lyrics.HostNativeRuby
+import com.spw.enhancedplayback.lyrics.HostNativeRubySpan
 import com.spw.enhancedplayback.lyrics.LyricLine
 import com.spw.enhancedplayback.lyrics.LyricPreviewRowKind
 import com.spw.enhancedplayback.lyrics.LyricWord
@@ -40,6 +42,9 @@ class TransliterationDisplayPolicyTest {
         amllJapaneseDocument = false
     )
     private val amllOff = amllOn.copy(amllRomanizationEnabled = false)
+
+    private fun hostRuby(text: String, reading: String) =
+        HostNativeRuby(text, listOf(HostNativeRubySpan(0, text.length, reading)))
 
     private fun cfg(
         showTranslation: Boolean = true,
@@ -81,7 +86,11 @@ class TransliterationDisplayPolicyTest {
 
     @Test
     fun `global transliteration off hides every language source from preview and mini while preserving original and translation`() {
-        data class Case(val line: LyricLine, val expectedRoman: String)
+        data class Case(
+            val line: LyricLine,
+            val expectedRoman: String,
+            val onContext: TransliterationDisplayContext
+        )
 
         val cases = listOf(
             Case(
@@ -90,7 +99,8 @@ class TransliterationDisplayPolicyTest {
                     translation = "跟在我身后的恶犬们在么",
                     amllGeneratedRomanization = "nae dwie ttaraoneun gaedeuri inna"
                 ),
-                "nae dwie ttaraoneun gaedeuri inna"
+                "nae dwie ttaraoneun gaedeuri inna",
+                amllOn
             ),
             Case(
                 LyricLine(
@@ -98,7 +108,8 @@ class TransliterationDisplayPolicyTest {
                     translation = "向夜晚奔去",
                     amllGeneratedRomanization = "yoru ni kakeru"
                 ),
-                "yoru ni kakeru"
+                "yoru ni kakeru",
+                amllOn
             ),
             Case(
                 LyricLine(
@@ -106,23 +117,28 @@ class TransliterationDisplayPolicyTest {
                     translation = "向夜晚奔去",
                     amllRomanization = "yoru ni kakeru"
                 ),
-                "yoru ni kakeru"
+                "yoru ni kakeru",
+                amllOn
             ),
             Case(
                 LyricLine(
                     1_000, 3_000, "내 맘대로 살고 싶어",
                     translation = "我想随心所欲地生活",
-                    transliteration = "内 芒得罗 撒尔高 西坡"
+                    transliteration = "内 芒得罗 撒尔高 西坡",
+                    hostNativeRuby = hostRuby("내 맘대로 살고 싶어", "内 芒得罗 撒尔高 西坡")
                 ),
-                "内 芒得罗 撒尔高 西坡"
+                "内 芒得罗 撒尔高 西坡",
+                TransliterationDisplayContext()
             ),
             Case(
                 LyricLine(
                     1_000, 3_000, "I love you",
                     translation = "我爱你",
-                    transliteration = "爱老虎油"
+                    transliteration = "爱老虎油",
+                    hostNativeRuby = hostRuby("I love you", "爱老虎油")
                 ),
-                "爱老虎油"
+                "爱老虎油",
+                TransliterationDisplayContext()
             ),
             Case(
                 LyricLine(
@@ -130,7 +146,8 @@ class TransliterationDisplayPolicyTest {
                     translation = "你们好吗",
                     amllGeneratedRomanization = "nei5 dei6 hou2 maa3"
                 ),
-                "nei5 dei6 hou2 maa3"
+                "nei5 dei6 hou2 maa3",
+                amllOn
             ),
             Case(
                 LyricLine(
@@ -138,11 +155,12 @@ class TransliterationDisplayPolicyTest {
                     translation = "你好",
                     amllGeneratedRomanization = "privet"
                 ),
-                "privet"
+                "privet",
+                amllOn
             )
         )
 
-        for ((line, expectedRoman) in cases) {
+        for ((line, expectedRoman, onContext) in cases) {
             val before = line.copy()
             val offPreview = preview(line, cfg(), amllOff)
             assertEquals(
@@ -171,7 +189,7 @@ class TransliterationDisplayPolicyTest {
             assertEquals(before.transliteration, line.transliteration)
             assertEquals(before.translation, line.translation)
 
-            val onPreview = preview(line, cfg(), amllOn)
+            val onPreview = preview(line, cfg(), onContext)
             assertEquals(
                 listOf(
                     LyricPreviewRowKind.ORIGINAL,
@@ -181,10 +199,10 @@ class TransliterationDisplayPolicyTest {
                 onPreview.rows.map { it.kind }
             )
             assertEquals(expectedRoman, onPreview.rows[2].text)
-            val onMini = assertNotNull(mini(line, noTranslationCfg, amllOn))
+            val onMini = assertNotNull(mini(line, noTranslationCfg, onContext))
             assertEquals(SecondarySlotKind.TRANSLATION, onMini.secondary.kind)
             assertEquals(expectedRoman, onMini.secondary.text)
-            assertTrue(shouldScrollSecondaryLyric(line, noTranslationCfg, amllOn))
+            assertTrue(shouldScrollSecondaryLyric(line, noTranslationCfg, onContext))
         }
     }
 
@@ -194,7 +212,8 @@ class TransliterationDisplayPolicyTest {
             1_000, 3_000, "내 뒤에",
             translation = "后面",
             transliteration = "raw",
-            amllGeneratedRomanization = "nae dwie"
+            amllGeneratedRomanization = "nae dwie",
+            hostNativeRuby = hostRuby("내 뒤에", "nae dwie")
         )
         val pluginOff = cfg(showTransliteration = false)
         assertFalse(TransliterationDisplayPolicy.resolve(pluginOff, amllOn).enabled)
@@ -209,18 +228,23 @@ class TransliterationDisplayPolicyTest {
     }
 
     @Test
-    fun `auxiliary source priority is generated then AMLL authored romanization then original upstream track`() {
+    fun `AMLL source priority is generated then authored and never falls back to host or upstream`() {
         val generated = LyricLine(
             1_000, 3_000, "夜に",
             transliteration = "raw",
             amllGeneratedRomanization = "generated",
-            amllRomanization = "amll-authored"
+            amllRomanization = "amll-authored",
+            hostNativeRuby = hostRuby("夜に", "host-native")
         )
         val authored = generated.copy(amllGeneratedRomanization = null)
-        val raw = authored.copy(amllRomanization = null)
+        val noAmll = authored.copy(amllRomanization = null)
         assertEquals("generated", preview(generated, cfg(), amllOn).rows.last().text)
         assertEquals("amll-authored", preview(authored, cfg(), amllOn).rows.last().text)
-        assertEquals("raw", preview(raw, cfg(), amllOn).rows.last().text)
+        val noAmllPreview = preview(noAmll, cfg(), amllOn)
+        assertEquals(listOf("夜に"), noAmllPreview.rows.map { it.text })
+        assertFalse(noAmllPreview.rows.any { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+        assertEquals("raw", noAmll.transliteration)
+        assertEquals("host-native", preview(noAmll, cfg(), TransliterationDisplayContext()).rows.last().text)
     }
 
     @Test
@@ -256,10 +280,14 @@ class TransliterationDisplayPolicyTest {
         }
 
         // 混合日语曲目中的韩语行按 AMLL RubySelection 的韩语例外继续允许罗马音。
-        val koreanInJapaneseDoc = LyricLine(1_000, 3_000, "안녕하세요", transliteration = "annyeonghaseyo")
+        val koreanInJapaneseDoc = LyricLine(
+            1_000, 3_000, "안녕하세요",
+            transliteration = "annyeonghaseyo",
+            amllGeneratedRomanization = "annyeonghaseyo"
+        )
         assertEquals("annyeonghaseyo", preview(koreanInJapaneseDoc, cfg(), japaneseFuriganaOnly).rows.last().text)
         // 纯拉丁行不属于日语注音对象；非日语曲目也不受日语注音方式影响。
-        val latin = LyricLine(1_000, 3_000, "Hello", transliteration = "haro")
+        val latin = LyricLine(1_000, 3_000, "Hello", transliteration = "haro", amllGeneratedRomanization = "haro")
         assertEquals("haro", preview(latin, cfg(), japaneseFuriganaOnly).rows.last().text)
         val notJapaneseDocument = japaneseFuriganaOnly.copy(amllJapaneseDocument = false)
         assertEquals("yoru ni kakeru", preview(japaneseWithKana, cfg(), notJapaneseDocument).rows.last().text)
@@ -310,7 +338,7 @@ class TransliterationDisplayPolicyTest {
     }
 
     @Test
-    fun `SPW structured roles correct ambiguous secondary slots and remain governed by global display`() {
+    fun `SPW structured roles keep authoritative translation while preview ignores upstream transliteration`() {
         val parsedWrongSlots = LyricLine(
             1_000, 3_000, "멈춘 시간 속",
             translation = "蒙村 西甘 嗖",
@@ -331,7 +359,10 @@ class TransliterationDisplayPolicyTest {
         assertEquals(listOf(LyricPreviewRowKind.ORIGINAL, LyricPreviewRowKind.TRANSLATION), hidden.rows.map { it.kind })
         assertEquals("停下的时间里", hidden.rows[1].text)
         val shown = preview(corrected, cfg(), amllOn)
-        assertEquals("蒙村 西甘 嗖", shown.rows.last().text)
+        assertEquals(listOf(LyricPreviewRowKind.ORIGINAL, LyricPreviewRowKind.TRANSLATION), shown.rows.map { it.kind })
+        assertEquals("停下的时间里", shown.rows[1].text)
+        assertFalse(shown.rows.any { it.kind == LyricPreviewRowKind.TRANSLITERATION })
+        assertEquals("蒙村 西甘 嗖", corrected.transliteration)
 
         // 时间或原文不匹配时不应用角色，不能把旧选择串到新歌词。
         val stale = authoritative.map { it.copy(text = "旧的原文") }
