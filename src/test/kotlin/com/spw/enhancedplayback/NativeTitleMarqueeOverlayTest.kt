@@ -2,6 +2,7 @@ package com.spw.enhancedplayback
 
 import androidx.compose.ui.Modifier
 import com.spw.enhancedplayback.ui.NativeTitleSuppressionController
+import com.spw.enhancedplayback.ui.ArtistMarqueeOverlayCoordinator
 import com.spw.enhancedplayback.ui.TitleMarqueeOverlayCoordinator
 import com.spw.enhancedplayback.ui.TitleOverlayGeometry
 import com.spw.enhancedplayback.ui.TitleOverlayPhase
@@ -224,5 +225,105 @@ class NativeTitleMarqueeOverlayTest {
             hostTextIdx > graphicsLayerIdx,
             "GraphicsLayer(alpha=0f) 必须位于宿主 TextStringSimpleElement 之前（外侧），否则原生文字仍以 alpha=1f 绘制"
         )
+    }
+
+    @Test
+    fun `20_artist_overlay_waits_for_valid_size_activates_and_keeps_independent_from_title`() {
+        val titleController = NativeTitleSuppressionController<FakeNode, FakeMod>(
+            isAttached = { it.attached },
+            isDeactivated = { it.deactivated },
+            getModifier = { it.mod },
+            setModifier = { n, m -> n.mod = m },
+            isPluginTagged = { it.hiddenTag },
+            makeHidden = { orig -> FakeMod("${orig.label}+alpha0", hiddenTag = true, nestDepth = orig.nestDepth + 1) }
+        )
+        val artistController = NativeTitleSuppressionController<FakeNode, FakeMod>(
+            isAttached = { it.attached },
+            isDeactivated = { it.deactivated },
+            getModifier = { it.mod },
+            setModifier = { n, m -> n.mod = m },
+            isPluginTagged = { it.hiddenTag },
+            makeHidden = { orig -> FakeMod("${orig.label}+alpha0", hiddenTag = true, nestDepth = orig.nestDepth + 1) }
+        )
+        val artistCoord = ArtistMarqueeOverlayCoordinator(artistController)
+        val titleOrig = FakeMod("Text(Title)")
+        val artistOrig = FakeMod("Text(Artist)")
+        val titleNode = FakeNode(titleOrig)
+        val artistNode = FakeNode(artistOrig)
+
+        // 标题覆盖层尚未激活时，歌手行完全不被触碰。
+        assertFalse(artistCoord.evaluate(false, artistNode, 1, "Artist", "k1", null, 0).isNativeSuppressed)
+        assertSame(artistOrig, artistNode.mod)
+
+        // 标题正常隐藏，歌手首帧宽度仍为 0 -> 先隐藏原生歌手并等待测量。
+        titleController.sync(true, titleNode, 1)
+        val waiting = artistCoord.evaluate(true, artistNode, 1, "Artist", "k1", TitleOverlayGeometry(0, 11, 115, 0), 0)
+        assertEquals(TitleOverlayPhase.SUPPRESSED_WAITING_FOR_SIZE, waiting.phase)
+        assertTrue(waiting.isNativeSuppressed)
+        assertTrue(artistNode.mod.hiddenTag)
+        assertTrue(titleNode.mod.hiddenTag)
+
+        // 有效尺寸 -> 激活并可重绘；标题仍只隐藏自己的节点，两者状态独立。
+        val artistGeom = TitleOverlayGeometry(0, 11, 115, 17)
+        val active = artistCoord.evaluate(true, artistNode, 1, "Artist", "k1", artistGeom, 42)
+        assertEquals(TitleOverlayPhase.ACTIVE, active.phase)
+        assertEquals(artistGeom, active.geometry)
+        assertEquals("Artist", active.artistText)
+        assertEquals(1, artistNode.mod.nestDepth)
+        assertEquals(1, titleNode.mod.nestDepth)
+
+        // 切歌/歌手文本变化 -> resetKey 变化且宿主新 Modifier 被重新包裹，不嵌套旧标记。
+        val artistNext = FakeMod("Text(Long Artist Name)")
+        artistNode.mod = artistNext
+        val switched = artistCoord.evaluate(true, artistNode, 1, "Long Artist Name", "k2", artistGeom, 180)
+        assertEquals(TitleOverlayPhase.ACTIVE, switched.phase)
+        assertNotEquals(active.resetKey, switched.resetKey)
+        assertEquals(1, artistNode.mod.nestDepth)
+
+        // 第二行切回歌词 -> 仅恢复歌手节点，标题仍保持隐藏，不影响原生歌词节点。
+        val restored = artistCoord.evaluate(true, null, 0, "", "k2", null, 0)
+        assertFalse(restored.isNativeSuppressed)
+        assertSame(artistNext, artistNode.mod)
+        assertTrue(titleNode.mod.hiddenTag)
+    }
+
+    @Test
+    fun `21_artist_overlay_rejects_ambiguity_detach_and_restores_with_title_lifecycle`() {
+        val ctrl = NativeTitleSuppressionController<FakeNode, FakeMod>(
+            isAttached = { it.attached },
+            isDeactivated = { it.deactivated },
+            getModifier = { it.mod },
+            setModifier = { n, m -> n.mod = m },
+            isPluginTagged = { it.hiddenTag },
+            makeHidden = { orig -> FakeMod("${orig.label}+alpha0", hiddenTag = true, nestDepth = orig.nestDepth + 1) }
+        )
+        val coord = ArtistMarqueeOverlayCoordinator(ctrl)
+        val orig = FakeMod("Text(Long Artist)")
+        val node = FakeNode(orig)
+        val geom = TitleOverlayGeometry(0, 11, 115, 17)
+
+        val active = coord.evaluate(true, node, 1, "Long Artist", "k1", geom, 180)
+        assertEquals(TitleOverlayPhase.ACTIVE, active.phase)
+        assertTrue(node.mod.hiddenTag)
+
+        // 多候选歧义不隐藏任何新节点，并恢复此前隐藏节点。
+        val ambiguous = coord.evaluate(true, node, 2, "Long Artist", "k1", geom, 180)
+        assertEquals(TitleOverlayPhase.DISABLED, ambiguous.phase)
+        assertSame(orig, node.mod)
+
+        // 重新激活后节点脱离 -> 清理状态；重新连接新节点可再次独立激活。
+        assertEquals(TitleOverlayPhase.ACTIVE, coord.evaluate(true, node, 1, "Long Artist", "k1", geom, 180).phase)
+        node.attached = false
+        assertEquals(TitleOverlayPhase.DISABLED, coord.evaluate(true, node, 1, "Long Artist", "k1", geom, 180).phase)
+        val newOrig = FakeMod("Text(Another Very Long Artist)")
+        val replacement = FakeNode(newOrig)
+        assertEquals(
+            TitleOverlayPhase.ACTIVE,
+            coord.evaluate(true, replacement, 1, "Another Very Long Artist", "k2", geom, 220).phase
+        )
+        assertTrue(replacement.mod.hiddenTag)
+        coord.restore("plugin_stop")
+        assertSame(newOrig, replacement.mod)
+        assertFalse(replacement.mod.hiddenTag)
     }
 }

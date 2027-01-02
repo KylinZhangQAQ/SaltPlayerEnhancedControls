@@ -1021,13 +1021,20 @@ class MiniPlayerHookManager(
                                 )
                             }
                             SecondarySlotKind.SONG_META -> {
-                                Text(
+                                MarqueeText(
                                     text = secondary.text,
-                                    modifier = Modifier.fillMaxWidth(),
+                                    resetKey = secondary.scrollResetKey,
+                                    enabled = secondary.scrollEnabled,
+                                    paused = snapshot.scrollPaused,
+                                    speedDpPerSec = snapshot.speedDpPerSec,
+                                    startPauseMs = snapshot.startPauseMs,
+                                    endPauseMs = snapshot.endPauseMs,
+                                    onlyWhenOverflow = true,
                                     color = subColor,
                                     style = subStyle,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    progressMemory = secondaryProgressMemory,
+                                    debugTag = "SECONDARY_META",
+                                    onDebugLog = onMarqueeDebugLog
                                 )
                             }
                             SecondarySlotKind.EMPTY -> Unit
@@ -1082,13 +1089,17 @@ class MiniPlayerHookManager(
                     )
                     if (current.secondaryText.isNotBlank()) {
                         Spacer(modifier = Modifier.height(2.dp))
-                        Text(
+                        MarqueeText(
                             text = current.secondaryText,
-                            modifier = Modifier.fillMaxWidth(),
+                            resetKey = current.secondaryScrollResetKey,
+                            enabled = current.scrollEnabled,
+                            paused = false,
+                            speedDpPerSec = current.speedDpPerSec,
+                            startPauseMs = current.startPauseMs,
+                            endPauseMs = current.endPauseMs,
+                            onlyWhenOverflow = current.onlyWhenOverflow,
                             color = subColor,
-                            style = subStyle,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            style = subStyle
                         )
                     }
                 }
@@ -1188,7 +1199,9 @@ class MiniPlayerHookManager(
         val track by playbackHub.currentTrack.collectAsState()
         val probeCoordsRef = remember { arrayOfNulls<WeakReference<LayoutCoordinates>>(1) }
         val coordinator = remember { TitleMarqueeOverlayCoordinator(createTitleSuppressionController()) }
+        val artistCoordinator = remember { ArtistMarqueeOverlayCoordinator(createTitleSuppressionController()) }
         var renderState by remember { mutableStateOf(coordinator.currentState) }
+        var artistRenderState by remember { mutableStateOf(artistCoordinator.currentState) }
 
         fun syncNow() {
             if (!active.get()) return
@@ -1196,8 +1209,10 @@ class MiniPlayerHookManager(
             if (coords == null || !coords.isAttached) return
             val probeNode = resolveLayoutNode(coords)
             val parentRowNode = resolveLayoutNode(coords.parentLayoutCoordinates) ?: return
-            val loc = locateNativeTitleOverlayInfo(parentRowNode, probeNode, coords)
+            val loc = locateNativeTitleOverlayInfo(parentRowNode, probeNode, coords, track.artist)
             val effectiveTitle = loc.titleSemanticsText?.takeIf { it.isNotBlank() } ?: track.title
+            val effectiveArtist = loc.artistSemanticsText?.trim()?.takeIf { it.isNotEmpty() } ?: track.artist.trim()
+            val trackKey = track.stableKey.ifBlank { "${track.title}|${track.artist}" }
             val prev = coordinator.currentState
             val next = runCatching {
                 coordinator.evaluate(
@@ -1209,7 +1224,7 @@ class MiniPlayerHookManager(
                     titleNode = loc.titleNode,
                     titleCandidateCount = loc.titleCandidates,
                     titleText = effectiveTitle,
-                    trackKey = track.stableKey.ifBlank { "${track.title}|${track.artist}" },
+                    trackKey = trackKey,
                     geometry = loc.geometry,
                     titleMeasuredWidthPx = loc.titleMeasuredWidthPx
                 )
@@ -1229,11 +1244,40 @@ class MiniPlayerHookManager(
                 }
                 renderState = next
             }
+            val prevArtist = artistCoordinator.currentState
+            val nextArtist = runCatching {
+                artistCoordinator.evaluate(
+                    overlayAllowed = next.phase == TitleOverlayPhase.ACTIVE && next.isNativeSuppressed,
+                    artistNode = loc.artistNode,
+                    artistCandidateCount = loc.artistCandidates,
+                    artistText = effectiveArtist,
+                    trackKey = trackKey,
+                    geometry = loc.artistGeometry,
+                    artistMeasuredWidthPx = loc.artistMeasuredWidthPx
+                )
+            }.getOrElse { err ->
+                logger.logSampled("artist_overlay_err", 10_000L, LogLevel.WARN, TAG, "歌手跑马灯覆盖层同步异常: ${err.message}")
+                artistCoordinator.restore("eval_exception")
+            }
+            if (nextArtist != prevArtist) {
+                if (prevArtist.phase != nextArtist.phase || prevArtist.detail != nextArtist.detail) {
+                    logger.logSampled(
+                        "artist_overlay_phase",
+                        2000L,
+                        LogLevel.DEBUG,
+                        TAG,
+                        "歌手跑马灯覆盖层状态变更: ${prevArtist.phase} -> ${nextArtist.phase} " +
+                            "(geom=${nextArtist.geometry}, detail=${nextArtist.detail})"
+                    )
+                }
+                artistRenderState = nextArtist
+            }
         }
 
         DisposableEffect(Unit) {
             val restorer: () -> Unit = {
                 coordinator.restore("hooks_uninstalled")
+                artistCoordinator.restore("hooks_uninstalled")
             }
             activeTitleOverlayRestorer = restorer
             onDispose {
@@ -1242,11 +1286,18 @@ class MiniPlayerHookManager(
                 }
                 probeCoordsRef[0] = null
                 val restored = coordinator.restore("overlay_disposed")
-                logger.logSampled("title_overlay_dispose", 2000L, LogLevel.DEBUG, TAG, "标题跑马灯覆盖层已卸载并恢复原生标题: ${restored.detail}")
+                val restoredArtist = artistCoordinator.restore("overlay_disposed")
+                logger.logSampled(
+                    "title_overlay_dispose",
+                    2000L,
+                    LogLevel.DEBUG,
+                    TAG,
+                    "标题/歌手跑马灯覆盖层已卸载并恢复原生节点: title=${restored.detail}, artist=${restoredArtist.detail}"
+                )
             }
         }
 
-        LaunchedEffect(track.stableKey, track.title, cfg.scrollingTitle.enabled, cfg.miniLyrics.enabled) {
+        LaunchedEffect(track.stableKey, track.title, track.artist, cfg.scrollingTitle.enabled, cfg.miniLyrics.enabled) {
             syncNow()
             delay(32L)
             syncNow()
@@ -1304,6 +1355,59 @@ class MiniPlayerHookManager(
             }
         ) { measurables, _ ->
             val state = renderState
+            val geom = state.geometry
+            val placeable = if (
+                measurables.isNotEmpty() &&
+                state.phase == TitleOverlayPhase.ACTIVE &&
+                geom != null &&
+                geom.isValid
+            ) {
+                measurables.first().measure(Constraints.fixed(geom.widthPx, geom.heightPx))
+            } else {
+                null
+            }
+            layout(0, 0) {
+                if (placeable != null && geom != null) {
+                    placeable.placeRelative(geom.offsetX, geom.offsetY)
+                }
+            }
+        }
+
+        val subStyle = SaltTheme.textStyles.sub
+        val subColor = SaltTheme.colors.subText
+        Layout(
+            modifier = Modifier
+                .size(0.dp)
+                .onGloballyPositioned { coords ->
+                    probeCoordsRef[0] = WeakReference(coords)
+                    syncNow()
+                },
+            content = {
+                val state = artistRenderState
+                if (state.phase == TitleOverlayPhase.ACTIVE && state.geometry != null && state.artistText.isNotBlank()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds(),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        MarqueeText(
+                            text = state.artistText,
+                            resetKey = state.resetKey,
+                            enabled = true,
+                            paused = false,
+                            speedDpPerSec = scrollCfg.speedDpPerSec,
+                            startPauseMs = scrollCfg.startPauseMs,
+                            endPauseMs = scrollCfg.endPauseMs,
+                            onlyWhenOverflow = scrollCfg.onlyWhenOverflow,
+                            color = subColor,
+                            style = subStyle
+                        )
+                    }
+                }
+            }
+        ) { measurables, _ ->
+            val state = artistRenderState
             val geom = state.geometry
             val placeable = if (
                 measurables.isNotEmpty() &&
@@ -1426,7 +1530,12 @@ class MiniPlayerHookManager(
             val titleSemanticsText: String?,
             val geometry: TitleOverlayGeometry?,
             val titleMeasuredWidthPx: Int,
-            val inferredExpanded: Boolean?
+            val inferredExpanded: Boolean?,
+            val artistNode: Any? = null,
+            val artistCandidates: Int = 0,
+            val artistSemanticsText: String? = null,
+            val artistGeometry: TitleOverlayGeometry? = null,
+            val artistMeasuredWidthPx: Int = 0
         )
 
         private fun createTitleSuppressionController(): NativeTitleSuppressionController<Any, Modifier> {
@@ -1495,7 +1604,8 @@ class MiniPlayerHookManager(
         private fun locateNativeTitleOverlayInfo(
             parentRow: Any,
             probeNode: Any?,
-            probeCoords: LayoutCoordinates
+            probeCoords: LayoutCoordinates,
+            expectedArtist: String
         ): NativeTitleOverlayInfo {
             val rowChildren = getNodeChildrenInfo(parentRow).filter { it !== probeNode }
             val trackCols = mutableListOf<Any>()
@@ -1523,6 +1633,26 @@ class MiniPlayerHookManager(
             val items = getNodeChildrenInfo(trackCol).filter { isLayoutNodeActive(it) }
             val titleCandidates = items.filter { !getNodeSemanticsText(it).isNullOrEmpty() }
             val titleNode = titleCandidates.singleOrNull()
+
+            val whitespace = Regex("\\s+")
+            val expectedArtistText = expectedArtist.trim().replace(whitespace, " ")
+            val artistCandidates = mutableListOf<Any>()
+            if (expectedArtistText.isNotEmpty()) {
+                fun collectArtistTextNodes(node: Any) {
+                    for (child in getNodeChildrenInfo(node)) {
+                        if (!isLayoutNodeActive(child) || child === titleNode) continue
+                        val semantic = getNodeSemanticsText(child)?.trim().orEmpty()
+                        if (semantic.isNotEmpty() &&
+                            semantic.replace(whitespace, " ") == expectedArtistText
+                        ) {
+                            artistCandidates += child
+                        }
+                        collectArtistTextNodes(child)
+                    }
+                }
+                collectArtistTextNodes(trackCol)
+            }
+            val artistNode = artistCandidates.singleOrNull()
 
             val slots = items.filter { nodeHasFillMaxWidth(it) && getNodeSemanticsText(it).isNullOrEmpty() }
                 .flatMap { getNodeChildrenInfo(it) }
@@ -1564,6 +1694,24 @@ class MiniPlayerHookManager(
                     )
                 }
             }
+            val artistCoords = (artistNode as? LayoutInfo)?.coordinates
+            var artistGeom: TitleOverlayGeometry? = null
+            var artistW = 0
+            if (trackColCoords != null && trackColCoords.isAttached &&
+                artistCoords != null && artistCoords.isAttached &&
+                probeCoords.isAttached
+            ) {
+                runCatching {
+                    val rel = probeCoords.localPositionOf(artistCoords, Offset.Zero)
+                    artistW = artistCoords.size.width
+                    artistGeom = TitleOverlayGeometry(
+                        offsetX = rel.x.roundToInt(),
+                        offsetY = rel.y.roundToInt(),
+                        widthPx = trackColCoords.size.width,
+                        heightPx = artistCoords.size.height
+                    )
+                }
+            }
 
             return NativeTitleOverlayInfo(
                 titleNode = titleNode,
@@ -1571,7 +1719,12 @@ class MiniPlayerHookManager(
                 titleSemanticsText = titleNode?.let { getNodeSemanticsText(it) },
                 geometry = geom,
                 titleMeasuredWidthPx = titleW,
-                inferredExpanded = inferredExpanded
+                inferredExpanded = inferredExpanded,
+                artistNode = artistNode,
+                artistCandidates = artistCandidates.size,
+                artistSemanticsText = artistNode?.let { getNodeSemanticsText(it) },
+                artistGeometry = artistGeom,
+                artistMeasuredWidthPx = artistW
             )
         }
 

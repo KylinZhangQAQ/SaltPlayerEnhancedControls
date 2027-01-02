@@ -325,3 +325,123 @@ internal class TitleMarqueeOverlayCoordinator<N : Any, M : Any>(
         return currentState
     }
 }
+
+internal data class ArtistOverlayState(
+    val phase: TitleOverlayPhase,
+    val geometry: TitleOverlayGeometry?,
+    val artistText: String,
+    val resetKey: String,
+    val isNativeSuppressed: Boolean,
+    val detail: String
+)
+
+/**
+ * Combo B 下第二行原生歌手文本的独立覆盖层协调器：
+ * - 只有标题覆盖层已成功隐藏原生标题并激活时才允许接管歌手节点；
+ * - 原生第二行正在显示歌词、时间或展开态提示时不匹配歌手文本，完全不触碰原生节点；
+ * - 仅在唯一命中、节点有效且已完成实际文本测量后隐藏原生歌手并绘制独立 MarqueeText；
+ * - 切歌、窗口变化或第二行切换为歌词时即时恢复/更新，任何异常或歧义立即撤销覆盖层。
+ */
+internal class ArtistMarqueeOverlayCoordinator<N : Any, M : Any>(
+    private val suppressionController: NativeTitleSuppressionController<N, M>
+) {
+    var currentState: ArtistOverlayState = ArtistOverlayState(
+        phase = TitleOverlayPhase.DISABLED,
+        geometry = null,
+        artistText = "",
+        resetKey = "",
+        isNativeSuppressed = false,
+        detail = "init"
+    )
+        private set
+
+    fun evaluate(
+        overlayAllowed: Boolean,
+        artistNode: N?,
+        artistCandidateCount: Int,
+        artistText: String,
+        trackKey: String,
+        geometry: TitleOverlayGeometry?,
+        artistMeasuredWidthPx: Int
+    ): ArtistOverlayState {
+        if (!overlayAllowed) {
+            return restoreTo(TitleOverlayPhase.DISABLED, "overlay_inactive")
+        }
+        if (artistNode == null || artistCandidateCount != 1) {
+            return restoreTo(
+                TitleOverlayPhase.DISABLED,
+                if (artistNode == null) "no_artist_node" else "ambiguous_artist_candidates=$artistCandidateCount"
+            )
+        }
+        val cleanArtist = artistText.trim()
+        if (cleanArtist.isEmpty()) {
+            return restoreTo(TitleOverlayPhase.DISABLED, "empty_artist_text")
+        }
+
+        val decision = suppressionController.sync(
+            shouldSuppress = true,
+            titleNode = artistNode,
+            candidateCount = artistCandidateCount
+        )
+        if (!suppressionController.isSuppressed) {
+            currentState = ArtistOverlayState(
+                phase = TitleOverlayPhase.DISABLED,
+                geometry = null,
+                artistText = "",
+                resetKey = "",
+                isNativeSuppressed = false,
+                detail = "suppression_failed:${decision.action}"
+            )
+            return currentState
+        }
+
+        val hasValidSize = geometry != null && geometry.isValid && artistMeasuredWidthPx > 0
+        if (!hasValidSize) {
+            currentState = ArtistOverlayState(
+                phase = TitleOverlayPhase.SUPPRESSED_WAITING_FOR_SIZE,
+                geometry = null,
+                artistText = cleanArtist,
+                resetKey = "ARTIST:$trackKey|$cleanArtist",
+                isNativeSuppressed = true,
+                detail = "suppressed_waiting_size"
+            )
+            return currentState
+        }
+
+        currentState = ArtistOverlayState(
+            phase = TitleOverlayPhase.ACTIVE,
+            geometry = geometry,
+            artistText = cleanArtist,
+            resetKey = "ARTIST:$trackKey|$cleanArtist",
+            isNativeSuppressed = true,
+            detail = "active"
+        )
+        return currentState
+    }
+
+    fun restore(reason: String = "explicit_restore"): ArtistOverlayState =
+        restoreTo(TitleOverlayPhase.DISABLED, reason)
+
+    private fun restoreTo(targetPhase: TitleOverlayPhase, reason: String): ArtistOverlayState {
+        if (suppressionController.isSuppressed ||
+            currentState.phase == TitleOverlayPhase.ACTIVE ||
+            currentState.phase == TitleOverlayPhase.SUPPRESSED_WAITING_FOR_SIZE
+        ) {
+            currentState = currentState.copy(
+                phase = TitleOverlayPhase.RESTORING,
+                geometry = null,
+                detail = "restoring:$reason"
+            )
+        }
+        val decision = suppressionController.restore(reason)
+        currentState = ArtistOverlayState(
+            phase = targetPhase,
+            geometry = null,
+            artistText = "",
+            resetKey = "",
+            isNativeSuppressed = false,
+            detail = "$reason(${decision.action})"
+        )
+        return currentState
+    }
+}

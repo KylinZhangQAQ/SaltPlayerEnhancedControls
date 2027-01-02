@@ -147,6 +147,7 @@ internal data class TitleBarSlotSnapshot(
     val primaryText: String,
     val secondaryText: String,
     val scrollResetKey: String,
+    val secondaryScrollResetKey: String,
     val scrollEnabled: Boolean,
     val speedDpPerSec: Float,
     val startPauseMs: Long,
@@ -250,8 +251,8 @@ internal fun resolveMiniLyricsSlots(
             // 底部歌名/歌手不包含歌词 lineIndex 与 previewNonce，普通换句时恒定不变、绝不闪烁
             contentKey = "META:${song.trackKey.ifBlank { effectiveTrackKey }}:$lyricSecondary",
             text = lyricSecondary,
-            scrollEnabled = false,
-            scrollResetKey = ""
+            scrollEnabled = true,
+            scrollResetKey = "LYRIC_META:${effectiveTrackKey}:$lyricSecondary"
         )
         else -> SecondaryRowSlotState(
             kind = SecondarySlotKind.EMPTY,
@@ -302,6 +303,7 @@ internal fun resolveTitleBarSlots(
         primaryText = primaryText,
         secondaryText = secondaryText,
         scrollResetKey = "TITLE:${song.trackKey}:$primaryText",
+        secondaryScrollResetKey = "ARTIST:${song.trackKey}:$secondaryText",
         scrollEnabled = scrollEnabled,
         speedDpPerSec = speedDpPerSec,
         startPauseMs = startPauseMs,
