@@ -118,4 +118,5 @@ gradle clean test build --no-daemon
 
 - 开源仓库：[KylinZhangQAQ/SaltPlayerEnhancedControls](https://github.com/KylinZhangQAQ/SaltPlayerEnhancedControls)
 - 面向用户的版本更新记录见 [CHANGELOG.md](CHANGELOG.md)。
+- 版本递增、更新日志边界与发布前检查流程见 [RELEASING.md](RELEASING.md)。
 - 本项目基于 [Apache License 2.0](LICENSE) 开源。
