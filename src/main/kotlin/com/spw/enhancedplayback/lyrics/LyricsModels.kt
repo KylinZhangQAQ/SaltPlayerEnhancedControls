@@ -6,6 +6,25 @@ data class LyricWord(
     val text: String
 )
 
+/**
+ * Salt Player 宿主日文罗马音引擎返回的单个读音区间。
+ * start/end 为原文行的 UTF-16 字符偏移（左闭右开），text 为宿主生成的读音文本。
+ */
+data class HostNativeRubySpan(
+    val start: Int,
+    val end: Int,
+    val text: String
+)
+
+/**
+ * 绑定在原文上的宿主原生读音注音集合。
+ * 保留宿主返回的原文与区间信息，不与其他来源的罗马音字段混用。
+ */
+data class HostNativeRuby(
+    val sourceText: String,
+    val spans: List<HostNativeRubySpan>
+)
+
 data class LyricLine(
     val startMs: Long,
     val endMs: Long,
@@ -19,7 +38,9 @@ data class LyricLine(
     val amllRomanization: String? = null,
     // AMLL 已完成角色分类的译文与标记；仅用于校正上游合并副文本的角色，不删除 raw 字段。
     val amllTranslation: String? = null,
-    val amllRolesResolved: Boolean = false
+    val amllRolesResolved: Boolean = false,
+    // Salt Player 宿主原生日文罗马音（只读投影），独立于 AMLL 与上游显式 transliteration 保存。
+    val hostNativeRuby: HostNativeRuby? = null
 )
 
 enum class LyricsSourceKind {

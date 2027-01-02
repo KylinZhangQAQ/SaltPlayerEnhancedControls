@@ -111,11 +111,19 @@ internal fun resolveSeekbarLyricPreview(
         line.translation?.let { rows += LyricPreviewRow(LyricPreviewRowKind.TRANSLATION, it) }
     }
     val transliterationPolicy = TransliterationDisplayPolicy.resolve(cfg, timeline.transliterationContext)
-    if (transliterationPolicy.allowsRomanization(line.original.orEmpty())) {
-        val romanization = line.generatedRomanization
-            ?: line.transliteration
-        romanization?.let { rows += LyricPreviewRow(LyricPreviewRowKind.TRANSLITERATION, it) }
+    val allowedTransliteration = transliterationPolicy.allowsRomanization(line.original.orEmpty())
+    val amllRomanization = if (allowedTransliteration) {
+        line.generatedRomanization ?: line.amllRomanization
+    } else {
+        null
     }
+    val upstreamRomanization = if (allowedTransliteration) line.transliteration else null
+    // Salt Player 原生罗马音是独立来源：只遵循插件显示开关与宿主注音模式，不受 AMLL 总闸影响；
+    // 宿主原生可用时优先展示（与原生歌词区域一致），缺失或宿主关闭时才回退 AMLL/上游显式来源；
+    // 所有来源只产生一个 TRANSLITERATION 行，绝不覆盖原始字段或重复追加。
+    val hostNativeRomanization = line.hostNativeRomanization.takeIf { cfg.showTransliteration }
+    val romanization = hostNativeRomanization ?: amllRomanization ?: upstreamRomanization
+    romanization?.let { rows += LyricPreviewRow(LyricPreviewRowKind.TRANSLITERATION, it) }
     return SeekbarLyricPreview(
         targetTimeMs = safeTarget,
         effectiveTimeMs = effective,
@@ -146,7 +154,9 @@ private data class NormalizedPreviewLine(
     val original: String?,
     val translation: String?,
     val transliteration: String?,
+    val amllRomanization: String?,
     val generatedRomanization: String?,
+    val hostNativeRomanization: String?,
     val words: List<LyricWord>
 )
 
@@ -161,7 +171,9 @@ private fun normalizePreviewTimeline(rawLines: List<LyricLine>): List<Normalized
         val original: String?,
         val translation: String?,
         val transliteration: String?,
+        val amllRomanization: String?,
         val generatedRomanization: String?,
+        val hostNativeRomanization: String?,
         val words: List<LyricWord>
     )
 
@@ -169,16 +181,20 @@ private fun normalizePreviewTimeline(rawLines: List<LyricLine>): List<Normalized
         val start = line.startMs.coerceAtLeast(0L)
         val original = line.text.trim().takeUnless { LyricsParser.isEmptyPlaceholder(it) }
         val translation = line.preferredTranslation()
-        val transliteration = LyricsParser.sanitizeSecondaryText(line.amllRomanization)
-            ?: LyricsParser.sanitizeSecondaryText(line.transliteration)
-        if (original == null && translation == null && transliteration == null) return@mapNotNull null
+        val transliteration = LyricsParser.sanitizeSecondaryText(line.transliteration)
+        val amllRomanization = LyricsParser.sanitizeSecondaryText(line.amllRomanization)
+        val hostNativeRomanization = line.hostNativeRomanizationText()
+        if (original == null && translation == null && transliteration == null &&
+            amllRomanization == null && hostNativeRomanization == null) return@mapNotNull null
         Entry(
             startMs = start,
             endMs = line.endMs.coerceAtLeast(start),
             original = original,
             translation = translation,
             transliteration = transliteration,
+            amllRomanization = amllRomanization,
             generatedRomanization = line.amllGeneratedRomanization?.trim()?.takeIf { it.isNotEmpty() },
+            hostNativeRomanization = hostNativeRomanization,
             words = line.words
         )
     }.sortedBy { it.startMs }
@@ -193,7 +209,9 @@ private fun normalizePreviewTimeline(rawLines: List<LyricLine>): List<Normalized
         var original: String? = null
         var translation: String? = null
         var transliteration: String? = null
+        var amllRomanization: String? = null
         var generatedRomanization: String? = null
+        var hostNativeRomanization: String? = null
         var words: List<LyricWord> = emptyList()
         var index = cursor
         while (index < entries.size && entries[index].startMs == start) {
@@ -208,18 +226,23 @@ private fun normalizePreviewTimeline(rawLines: List<LyricLine>): List<Normalized
             if (original == null || entry.original == null || entry.original == original) {
                 if (translation == null) translation = entry.translation
                 if (transliteration == null) transliteration = entry.transliteration
+                if (amllRomanization == null) amllRomanization = entry.amllRomanization
                 if (generatedRomanization == null) generatedRomanization = entry.generatedRomanization
+                if (hostNativeRomanization == null) hostNativeRomanization = entry.hostNativeRomanization
             }
             index++
         }
-        if (original != null || translation != null || transliteration != null) {
+        if (original != null || translation != null || transliteration != null ||
+            amllRomanization != null || generatedRomanization != null || hostNativeRomanization != null) {
             merged += NormalizedPreviewLine(
                 startMs = start,
                 endMs = end,
                 original = original,
                 translation = translation,
                 transliteration = transliteration,
+                amllRomanization = amllRomanization,
                 generatedRomanization = generatedRomanization,
+                hostNativeRomanization = hostNativeRomanization,
                 words = words
             )
         }

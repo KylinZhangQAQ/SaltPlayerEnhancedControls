@@ -3,6 +3,10 @@ package com.spw.enhancedplayback.lyrics
 import com.spw.enhancedplayback.compat.SpwLyricsJmxClient
 import com.spw.enhancedplayback.compat.AmllPreparedLyrics
 import com.spw.enhancedplayback.compat.AmllPreparedLyricsReader
+import com.spw.enhancedplayback.compat.HostNativeRomanizationReader
+import com.spw.enhancedplayback.compat.HostNativeRomanizationSnapshot
+import com.spw.enhancedplayback.compat.attachHostNativeRuby
+import com.spw.enhancedplayback.compat.describeHostNativeRomanizationFailure
 import com.spw.enhancedplayback.compat.attachAmllGeneratedRomanizations
 import com.spw.enhancedplayback.compat.applySpwStructuredRoles
 import com.spw.enhancedplayback.compat.toDisplayContext
@@ -30,7 +34,8 @@ class MiniLyricsCoordinator(
     private val logger: PluginLogger,
     private val configProvider: () -> MiniLyricsConfig,
     private val jmxReader: () -> SpwLyricsJmxClient.Snapshot? = { SpwLyricsJmxClient.readSnapshot() },
-    private val amllPreparedProvider: ((TrackInfo) -> AmllPreparedLyrics?)? = null
+    private val amllPreparedProvider: ((TrackInfo) -> AmllPreparedLyrics?)? = null,
+    private val hostNativeRomanizationProvider: (() -> HostNativeRomanizationSnapshot?)? = null
 ) : AutoCloseable {
 
     private val _state = MutableStateFlow(ActiveLyricsState())
@@ -58,6 +63,8 @@ class MiniLyricsCoordinator(
     private var lastAmllRawLines: List<LyricLine>? = null
     private var lastAmllPrepared: AmllPreparedLyrics? = null
     private var lastAmllEnrichedLines: List<LyricLine>? = null
+    private var lastHostNativeSnapshot: HostNativeRomanizationSnapshot? = null
+    private var lastHostNativeFailureWarnKey: String? = null
     private var lastTransliterationContext: TransliterationDisplayContext = TransliterationDisplayContext()
 
     private val ticker: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
@@ -109,6 +116,7 @@ class MiniLyricsCoordinator(
             lastJmxRevision = -1L
             lastHostRawSize = -1
             lastHostFirstText = ""
+            lastHostNativeSnapshot = null
             lastTransliterationContext = TransliterationDisplayContext()
             _state.value = ActiveLyricsState(trackKey = trackKey)
             _previewTimeline.value = LyricsTimeline(trackKey = trackKey)
@@ -296,6 +304,7 @@ class MiniLyricsCoordinator(
     ): List<LyricLine> {
         var preparedForTick: AmllPreparedLyrics? = null
         val enrichedLines = if (lines.isEmpty()) {
+            lastHostNativeSnapshot = null
             lines
         } else {
             val track = playbackHub.currentTrack.value
@@ -304,13 +313,21 @@ class MiniLyricsCoordinator(
             } else {
                 null
             }
+            val hostNativeSnapshot = if (track.stableKey == trackKey) {
+                readHostNativeRomanization()
+            } else {
+                null
+            }
             preparedForTick = prepared
-            if (lastAmllRawLines === lines && lastAmllPrepared === prepared) {
+            if (lastAmllRawLines === lines && lastAmllPrepared === prepared &&
+                lastHostNativeSnapshot == hostNativeSnapshot) {
                 lastAmllEnrichedLines ?: lines
             } else {
-                attachAmllGeneratedRomanizations(lines, prepared).also { enriched ->
+                val amllEnriched = attachAmllGeneratedRomanizations(lines, prepared)
+                attachHostNativeRuby(amllEnriched, hostNativeSnapshot).also { enriched ->
                     lastAmllRawLines = lines
                     lastAmllPrepared = prepared
+                    lastHostNativeSnapshot = hostNativeSnapshot
                     lastAmllEnrichedLines = enriched
                 }
             }
@@ -332,6 +349,16 @@ class MiniLyricsCoordinator(
                     level = LogLevel.DEBUG,
                     tag = TAG,
                     message = "已合并 AMLL 辅助歌词: generated=$applied, trackKey=$trackKey"
+                )
+            }
+            val hostApplied = enrichedLines.count { it.hostNativeRuby != null }
+            if (hostApplied > 0) {
+                logger.logSampled(
+                    sampleKey = "host_native_ruby_applied",
+                    minIntervalMs = 2_000L,
+                    level = LogLevel.DEBUG,
+                    tag = TAG,
+                    message = "已合并宿主原生罗马音: lines=$hostApplied, mode=${lastHostNativeSnapshot?.modeName.orEmpty()}, trackKey=$trackKey"
                 )
             }
         }
@@ -356,6 +383,34 @@ class MiniLyricsCoordinator(
                 level = LogLevel.WARN,
                 tag = TAG,
                 message = "AMLL 自动注音只读兼容不可用，保留 SPW Lyrics 数据: ${failure.javaClass.simpleName}: ${failure.message}"
+            )
+        }
+    }
+
+    private fun readHostNativeRomanization(): HostNativeRomanizationSnapshot? {
+        hostNativeRomanizationProvider?.let { provider ->
+            return runCatching { provider() }.onFailure(::reportHostNativeRomanizationFailure).getOrNull()
+        }
+        return HostNativeRomanizationReader.readCurrent { failure ->
+            reportHostNativeRomanizationFailure(failure)
+        }
+    }
+
+    private fun reportHostNativeRomanizationFailure(failure: Throwable) {
+        val summary = describeHostNativeRomanizationFailure(failure)
+        if (summary != lastHostNativeFailureWarnKey) {
+            lastHostNativeFailureWarnKey = summary
+            logger.warn(
+                TAG,
+                "宿主原生罗马音只读兼容不可用，保留 AMLL/上游歌词数据: $summary"
+            )
+        } else {
+            logger.logSampled(
+                sampleKey = "host_native_ruby_read",
+                minIntervalMs = 30_000L,
+                level = LogLevel.DEBUG,
+                tag = TAG,
+                message = "宿主原生罗马音只读兼容不可用: $summary"
             )
         }
     }

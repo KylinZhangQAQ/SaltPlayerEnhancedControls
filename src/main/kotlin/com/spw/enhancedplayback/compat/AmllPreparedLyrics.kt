@@ -229,7 +229,7 @@ private fun composeWithBackgrounds(main: String, backgrounds: List<String>): Str
 private fun cleanAmllSecondary(raw: String?): String? =
     raw?.trim()?.replace(WHITESPACE, " ")?.takeIf { it.isNotEmpty() }
 
-private data class ParentheticalSuffix(
+internal data class ParentheticalSuffix(
     val mainText: String,
     val groups: List<String>
 )
@@ -238,7 +238,7 @@ private data class ParentheticalSuffix(
  * 只识别句尾括号分组，返回去掉全部分组后的主句。括号内文本同样经过空白规范化，
  * 以便与 AMLL 分开保存的原文行比较；句中没有有效主句时不启用该路径。
  */
-private fun splitTrailingParentheticalGroups(normalized: String): ParentheticalSuffix? {
+internal fun splitTrailingParentheticalGroups(normalized: String): ParentheticalSuffix? {
     var rest = normalized.trim()
     val groups = ArrayList<String>()
     while (true) {
@@ -252,7 +252,7 @@ private fun splitTrailingParentheticalGroups(normalized: String): ParentheticalS
     return ParentheticalSuffix(mainText = rest, groups = groups)
 }
 
-private fun normalizeLyricText(value: String): String = value.trim().replace(WHITESPACE, " ")
+internal fun normalizeLyricText(value: String): String = value.trim().replace(WHITESPACE, " ")
 
 private val WHITESPACE = Regex("\\s+")
 private val TRAILING_GROUP = Regex("\\s*[(（]([^()（）]+)[)）]\\s*$")
