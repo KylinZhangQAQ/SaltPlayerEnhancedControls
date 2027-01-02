@@ -111,11 +111,12 @@ internal fun resolveSeekbarLyricPreview(
         line.translation?.let { rows += LyricPreviewRow(LyricPreviewRowKind.TRANSLATION, it) }
     }
     val transliterationPolicy = TransliterationDisplayPolicy.resolve(cfg, timeline.transliterationContext)
-    // 来源先于优先级：AMLL 启用时只能读取 AMLL 自己的 generated/authored 罗马音；AMLL 关闭时
-    // 只能读取宿主原生结果。两个分支均禁止跨来源回退（包括上游显式 transliteration），每行最多一行。
+    // 来源先于优先级：AMLL 启用时只读取由 AMLL 大屏实际投影得到的整行显示罗马音
+    // （含 generated/authored ruby、word-level ruby 与可见的 line.romanization 辅助行）；
+    // AMLL 关闭时只读取宿主原生结果。两个分支均禁止跨来源回退（包括上游显式 transliteration），每行最多一行。
     val romanization = when (timeline.romanizationSource) {
         RomanizationSource.AMLL -> if (transliterationPolicy.allowsRomanization(line.original.orEmpty())) {
-            line.generatedRomanization ?: line.amllRomanization
+            line.amllDisplayedRomanization
         } else {
             null
         }
@@ -151,8 +152,7 @@ private data class NormalizedPreviewLine(
     val endMs: Long,
     val original: String?,
     val translation: String?,
-    val amllRomanization: String?,
-    val generatedRomanization: String?,
+    val amllDisplayedRomanization: String?,
     val hostNativeRomanization: String?,
     val words: List<LyricWord>
 )
@@ -167,8 +167,7 @@ private fun normalizePreviewTimeline(rawLines: List<LyricLine>): List<Normalized
         val endMs: Long,
         val original: String?,
         val translation: String?,
-        val amllRomanization: String?,
-        val generatedRomanization: String?,
+        val amllDisplayedRomanization: String?,
         val hostNativeRomanization: String?,
         val words: List<LyricWord>
     )
@@ -177,17 +176,16 @@ private fun normalizePreviewTimeline(rawLines: List<LyricLine>): List<Normalized
         val start = line.startMs.coerceAtLeast(0L)
         val original = line.text.trim().takeUnless { LyricsParser.isEmptyPlaceholder(it) }
         val translation = line.preferredTranslation()
-        val amllRomanization = LyricsParser.sanitizeSecondaryText(line.amllRomanization)
+        val amllDisplayedRomanization = LyricsParser.sanitizeSecondaryText(line.amllDisplayedRomanization)
         val hostNativeRomanization = line.hostNativeRomanizationText()
-        if (original == null && translation == null && amllRomanization == null &&
+        if (original == null && translation == null && amllDisplayedRomanization == null &&
             hostNativeRomanization == null) return@mapNotNull null
         Entry(
             startMs = start,
             endMs = line.endMs.coerceAtLeast(start),
             original = original,
             translation = translation,
-            amllRomanization = amllRomanization,
-            generatedRomanization = line.amllGeneratedRomanization?.trim()?.takeIf { it.isNotEmpty() },
+            amllDisplayedRomanization = amllDisplayedRomanization,
             hostNativeRomanization = hostNativeRomanization,
             words = line.words
         )
@@ -202,8 +200,7 @@ private fun normalizePreviewTimeline(rawLines: List<LyricLine>): List<Normalized
         var end = first.endMs
         var original: String? = null
         var translation: String? = null
-        var amllRomanization: String? = null
-        var generatedRomanization: String? = null
+        var amllDisplayedRomanization: String? = null
         var hostNativeRomanization: String? = null
         var words: List<LyricWord> = emptyList()
         var index = cursor
@@ -218,21 +215,21 @@ private fun normalizePreviewTimeline(rawLines: List<LyricLine>): List<Normalized
             // 不把另一条不同原文的译文错配到当前原文上。
             if (original == null || entry.original == null || entry.original == original) {
                 if (translation == null) translation = entry.translation
-                if (amllRomanization == null) amllRomanization = entry.amllRomanization
-                if (generatedRomanization == null) generatedRomanization = entry.generatedRomanization
+                if (amllDisplayedRomanization == null) {
+                    amllDisplayedRomanization = entry.amllDisplayedRomanization
+                }
                 if (hostNativeRomanization == null) hostNativeRomanization = entry.hostNativeRomanization
             }
             index++
         }
-        if (original != null || translation != null || amllRomanization != null ||
-            generatedRomanization != null || hostNativeRomanization != null) {
+        if (original != null || translation != null || amllDisplayedRomanization != null ||
+            hostNativeRomanization != null) {
             merged += NormalizedPreviewLine(
                 startMs = start,
                 endMs = end,
                 original = original,
                 translation = translation,
-                amllRomanization = amllRomanization,
-                generatedRomanization = generatedRomanization,
+                amllDisplayedRomanization = amllDisplayedRomanization,
                 hostNativeRomanization = hostNativeRomanization,
                 words = words
             )

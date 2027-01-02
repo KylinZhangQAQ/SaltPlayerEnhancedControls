@@ -236,7 +236,10 @@ class AmllPreparedLyricsTest {
         // AMLL 来源下没有生成结果时不跨来源读取上游 transliteration，也不留下空行。
         val fallback = resolveSeekbarLyricPreview(
             LyricsTimeline(
-                lines = listOf(base.copy(amllGeneratedRomanization = null)),
+                lines = listOf(base.copy(
+                    amllGeneratedRomanization = null,
+                    amllDisplayedRomanization = null
+                )),
                 transliterationContext = amllContext
             ),
             1_500, MiniLyricsConfig(showTranslation = true, showTransliteration = true)

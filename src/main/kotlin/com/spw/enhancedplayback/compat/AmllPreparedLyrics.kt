@@ -7,11 +7,27 @@ import com.spw.enhancedplayback.lyrics.TransliterationDisplayContext
  * AMLL 内部富文档的只读投影。只保留与原文字符区间及生成标记有关的数据，
  * 不复制或调用 AMLL 的注音生成算法。
  */
+data class AmllSyllable(
+    val text: String,
+    val startMs: Long = 0L,
+    val endMs: Long = 0L,
+    val timed: Boolean = false
+)
+
 data class AmllLyricAnnotation(
     val start: Int,
     val end: Int,
     val text: String,
-    val generated: Boolean
+    val generated: Boolean,
+    val syllables: List<AmllSyllable> = emptyList(),
+    val distribute: Boolean = false
+)
+
+/** AMLL 行内词片只读投影；word.ruby / rubySyllables 会经 native Line::ruby() 提升为显示 ruby。 */
+data class AmllPreparedWord(
+    val text: String,
+    val ruby: String = "",
+    val rubySyllables: List<AmllSyllable> = emptyList()
 )
 
 data class AmllPreparedLine(
@@ -20,7 +36,12 @@ data class AmllPreparedLine(
     val original: String,
     val annotations: List<AmllLyricAnnotation>,
     val translation: String? = null,
-    val romanization: String? = null
+    val romanization: String? = null,
+    // 大屏 Document.displayLines() 的实际 ruby 投影；缺省兼容仅提供 annotations 的测试/旧调用。
+    val displayRuby: List<AmllLyricAnnotation> = annotations,
+    val romanizationSyllables: List<AmllSyllable> = emptyList(),
+    val romanizationAbove: Boolean = false,
+    val words: List<AmllPreparedWord> = emptyList()
 )
 
 /**
@@ -67,6 +88,76 @@ internal fun amllPreparedMatchesTrack(trackKey: String, trackId: String, path: S
         (path.isNotBlank() && presentedPath.isNotBlank())
 }
 
+/**
+ * 与 AMLL 1.4.4 native `Line::ruby()` 等价的只读投影（用于无法调用 displayLines 时回退）：
+ * 1. 先按词片顺序把非空 word.ruby 提升为 Annotation（generated=false）；
+ * 2. 再追加有效、不与已提升 word ruby 重叠的原始 line.annotations，保留 generated 标记；
+ * 3. 最后按原文起点稳定排序。UTF-16 区间与 Kotlin String.length / Rust encode_utf16 一致。
+ * 正常生产优先直接读取 AMLL displayLines().ruby；此函数也作为无运行时依赖的回归基准。
+ */
+internal fun projectAmllDisplayRuby(
+    words: List<AmllPreparedWord>,
+    annotations: List<AmllLyricAnnotation>
+): List<AmllLyricAnnotation> {
+    val out = ArrayList<AmllLyricAnnotation>()
+    var position = 0
+    for (word in words) {
+        val end = position + word.text.length
+        if (word.ruby.trim().isNotEmpty() && position < end) {
+            val syllables = word.rubySyllables.ifEmpty { listOf(AmllSyllable(word.ruby)) }
+            out += AmllLyricAnnotation(
+                start = position,
+                end = end,
+                text = syllables.joinToString("") { it.text },
+                generated = false,
+                syllables = syllables
+            )
+        }
+        position = end
+    }
+    for (annotation in annotations) {
+        val syllables = annotation.syllables.ifEmpty { listOf(AmllSyllable(annotation.text)) }
+        if (annotation.start < 0 || annotation.start >= annotation.end || annotation.end > position ||
+            syllables.none { it.text.isNotBlank() }
+        ) {
+            continue
+        }
+        val firstAfterStart = out.firstOrNull { it.end > annotation.start }
+        if (firstAfterStart != null && firstAfterStart.start < annotation.end && annotation.start < firstAfterStart.end) {
+            continue
+        }
+        out += annotation
+    }
+    return out.sortedBy { it.start }
+}
+
+/**
+ * 大屏的罗马音 ruby 投影：native Word ruby 为 authored(generated=false)，自动注音保留 generated=true。
+ * 两者只要含拉丁读音且落在原文有效区间，均可按大屏规则显示为罗马音；假名/振假名自然被 Latin 过滤排除。
+ */
+internal fun flattenAmllDisplayedRomanization(
+    original: String,
+    annotations: List<AmllLyricAnnotation>
+): String? = flattenAmllAnnotations(original, annotations, generatedOnly = false)
+
+/**
+ * 按 AMLL `LyricTextLayout.kt` 的真实规则选择整行显示用罗马音：
+ * - `line.romanization` 仅在 visibility.showRoman（由预览策略统一控制）且
+ *   `line.annotations` 为空，或其 `romanizationSyllables` 有任一 syllable 未被原始 annotations 覆盖时，
+ *   才作为完整辅助罗马音行显示；因此此时优先使用该完整行文本（即使 ruby 也同时显示）。
+ * - 否则大屏仅显示 Roman ruby：对 displayRuby 中全部 authored/generated Latin annotations 按 UTF-16 区间还原。
+ * - Furigana/假名 annotation 不产生罗马音；没有任何可显示罗马音时返回 null。
+ */
+internal fun AmllPreparedLine.displayedRomanization(): String? {
+    val auxiliaryVisible = annotations.isEmpty() || romanizationSyllables.any { syllable ->
+        annotations.none { annotation -> syllable in annotation.syllables }
+    }
+    if (auxiliaryVisible) {
+        cleanAmllSecondary(romanization)?.let { return it }
+    }
+    return flattenAmllDisplayedRomanization(original, displayRuby)
+}
+
 internal fun AmllPreparedLyrics?.toDisplayContext(amllEnabled: Boolean = this != null): TransliterationDisplayContext {
     if (!amllEnabled) return TransliterationDisplayContext()
     val display = this?.display ?: return TransliterationDisplayContext(
@@ -90,20 +181,21 @@ internal fun AmllPreparedLyrics?.toDisplayContext(amllEnabled: Boolean = this !=
 internal fun clearAmllDerivedFields(lines: List<LyricLine>): List<LyricLine> {
     if (lines.none {
             it.amllGeneratedRomanization != null || it.amllRomanization != null ||
-                it.amllTranslation != null || it.amllRolesResolved
+                it.amllDisplayedRomanization != null || it.amllTranslation != null || it.amllRolesResolved
         }
     ) {
         return lines
     }
     return lines.map { line ->
         if (line.amllGeneratedRomanization == null && line.amllRomanization == null &&
-            line.amllTranslation == null && !line.amllRolesResolved
+            line.amllDisplayedRomanization == null && line.amllTranslation == null && !line.amllRolesResolved
         ) {
             line
         } else {
             line.copy(
                 amllGeneratedRomanization = null,
                 amllRomanization = null,
+                amllDisplayedRomanization = null,
                 amllTranslation = null,
                 amllRolesResolved = false
             )
@@ -121,10 +213,16 @@ internal fun clearAmllDerivedFields(lines: List<LyricLine>): List<LyricLine> {
 internal fun flattenAmllGeneratedRomanization(
     original: String,
     annotations: List<AmllLyricAnnotation>
+): String? = flattenAmllAnnotations(original, annotations, generatedOnly = true)
+
+private fun flattenAmllAnnotations(
+    original: String,
+    annotations: List<AmllLyricAnnotation>,
+    generatedOnly: Boolean
 ): String? {
     if (original.isEmpty() || annotations.isEmpty()) return null
     val usable = annotations.asSequence()
-        .filter { it.generated }
+        .filter { !generatedOnly || it.generated }
         .filter { it.start >= 0 && it.end > it.start && it.end <= original.length }
         .filter { annotation -> annotation.text.any { hasLatinLetter(it) } }
         .sortedWith(compareBy<AmllLyricAnnotation> { it.start }.thenBy { it.end })
@@ -171,6 +269,7 @@ internal fun attachAmllGeneratedRomanizations(
             generated = flattenAmllGeneratedRomanization(line.original, line.annotations),
             translation = cleanAmllSecondary(line.translation),
             romanization = cleanAmllSecondary(line.romanization),
+            displayedRomanization = line.displayedRomanization(),
             rolesResolved = line.translation != null && line.romanization != null
         )
     }
@@ -204,6 +303,7 @@ internal fun attachAmllGeneratedRomanizations(
         attached[index] = AttachedReadings(
             generated = best.generated,
             romanization = best.romanization,
+            displayedRomanization = best.displayedRomanization,
             translation = best.translation.takeIf { best.rolesResolved },
             rolesResolved = best.rolesResolved
         )
@@ -241,9 +341,13 @@ internal fun attachAmllGeneratedRomanizations(
         val romanization = main.romanization?.let { reading ->
             composeWithBackgrounds(reading, backgrounds.mapNotNull { it.romanization })
         }
+        val displayedRomanization = main.displayedRomanization?.let { reading ->
+            composeWithBackgrounds(reading, backgrounds.mapNotNull { it.displayedRomanization })
+        }
         attached[index] = AttachedReadings(
             generated = generated,
             romanization = romanization,
+            displayedRomanization = displayedRomanization,
             translation = main.translation.takeIf { main.rolesResolved },
             rolesResolved = main.rolesResolved
         )
@@ -255,6 +359,7 @@ internal fun attachAmllGeneratedRomanizations(
         line.copy(
             amllGeneratedRomanization = reading.generated,
             amllRomanization = reading.romanization,
+            amllDisplayedRomanization = reading.displayedRomanization,
             amllTranslation = reading.translation,
             amllRolesResolved = reading.rolesResolved
         )
@@ -268,12 +373,14 @@ private data class AmllProjection(
     val generated: String?,
     val translation: String?,
     val romanization: String?,
+    val displayedRomanization: String?,
     val rolesResolved: Boolean
 )
 
 private data class AttachedReadings(
     val generated: String?,
     val romanization: String?,
+    val displayedRomanization: String?,
     val translation: String?,
     val rolesResolved: Boolean
 )

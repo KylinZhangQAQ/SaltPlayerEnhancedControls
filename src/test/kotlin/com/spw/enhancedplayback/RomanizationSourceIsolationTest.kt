@@ -75,11 +75,22 @@ class RomanizationSourceIsolationTest {
             hostNativeRuby = hostRuby(original, "host native")
         )
 
-        // A/B：AMLL 来源只看 AMLL generated/authored；宿主 On/Off 与 AMLL 总闸共同影响结果。
+        // A/B：AMLL 来源只读 AMLL 大屏显示投影（generated/authored 已由投影选定）；宿主 On/Off 与 AMLL 总闸共同影响结果。
         assertEquals("amll generated", preview(all, RomanizationSource.AMLL, amllOn).rows.last().text)
         assertEquals("amll generated", preview(all.copy(hostNativeRuby = null), RomanizationSource.AMLL, amllOn).rows.last().text)
-        assertEquals("amll authored", preview(all.copy(amllGeneratedRomanization = null), RomanizationSource.AMLL, amllOn).rows.last().text)
-        val noAmll = all.copy(amllGeneratedRomanization = null, amllRomanization = null)
+        assertEquals(
+            "amll authored",
+            preview(
+                all.copy(amllGeneratedRomanization = null, amllDisplayedRomanization = "amll authored"),
+                RomanizationSource.AMLL,
+                amllOn
+            ).rows.last().text
+        )
+        val noAmll = all.copy(
+            amllGeneratedRomanization = null,
+            amllRomanization = null,
+            amllDisplayedRomanization = null
+        )
         val noAmllRows = preview(noAmll, RomanizationSource.AMLL, amllOn).rows
         assertEquals(listOf(original, "今天是晴天"), noAmllRows.map { it.text })
         assertTrue(noAmllRows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })

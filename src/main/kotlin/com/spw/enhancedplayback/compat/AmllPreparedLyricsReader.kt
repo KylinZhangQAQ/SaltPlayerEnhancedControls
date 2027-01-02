@@ -10,10 +10,11 @@ import javax.management.ObjectName
 /**
  * 对 AMLL into SPW 1.4.4 已准备富文档的只读兼容读取器。
  *
- * AMLL 的公开 JMX 协议只接收 TTML，不导出自动生成的注解；生成结果仅存在于
- * AmllRuntime.presentation.document.lines[].annotations。这里通过 MBean 的类加载器
- * 定位当前运行实例，并仅调用现有 getter 读取不可变快照，不调用生成器、不写状态、
- * 不修改 AMLL 文件。任何结构差异、停用或读取失败均返回 null，由调用方保留原 SPW 时间轴。
+ * AMLL 的公开 JMX 协议只接收 TTML，不导出自动生成的注解；生成结果存在于
+ * AmllRuntime.presentation.document 的 lines/words/annotations，并经现有 displayLines()
+ * 投影为显示 ruby。这里通过 MBean 的类加载器定位当前运行实例，只调用现有 getter 与只读
+ * displayLines() 读取不可变快照，不调用生成器、不写状态、不修改 AMLL 文件。任何结构差异、
+ * 停用或读取失败均返回 null，由调用方保留原 SPW 时间轴。
  */
 internal object AmllPreparedLyricsReader {
     private const val TTML_RECEIVER = "io.github.gaboron.amllspw:type=TtmlReceiver,version=1"
@@ -209,37 +210,93 @@ internal object AmllPreparedLyricsReader {
         }
     }
 
-    private fun extract(trackKey: String, document: Any, display: AmllDisplayState): AmllPreparedLyrics {
+    /**
+     * 只读投影 AMLL prepared 文档；internal 以便 JVM 夹具走与生产完全相同的反射映射。
+     * 大屏实际显示罗马音来自 `document.displayLines().ruby`（native Line::ruby() = word ruby + annotations）。
+     * 优先读取该真实投影；若内部方法不可用/返回结构不符，才使用与 native 同规则的
+     * [projectAmllDisplayRuby] 回退。原始 annotations 与 line.romanization 继续独立保留。
+     */
+    internal fun extract(trackKey: String, document: Any, display: AmllDisplayState): AmllPreparedLyrics {
         val lines = document.callGetter("getLines") as? List<*> ?: error("AMLL document lines unavailable")
-        val projected = lines.mapNotNull { item ->
-            val line = item ?: return@mapNotNull null
-            val original = line.callGetter("getText") as? String ?: return@mapNotNull null
+        val displayRubyRows = readDisplayRubyRows(document, lines.size)
+        val projected = lines.mapIndexedNotNull { index, item ->
+            val line = item ?: return@mapIndexedNotNull null
+            val original = line.callGetter("getText") as? String ?: return@mapIndexedNotNull null
             val annotations = line.callGetter("getAnnotations") as? List<*> ?: emptyList<Any>()
-            val mapped = annotations.mapNotNull { value ->
-                val annotation = value ?: return@mapNotNull null
-                val start = (annotation.callGetter("getStart") as? Number)?.toInt() ?: return@mapNotNull null
-                val end = (annotation.callGetter("getEnd") as? Number)?.toInt() ?: return@mapNotNull null
-                val syllables = annotation.callGetter("getSyllables") as? List<*> ?: emptyList<Any>()
-                val text = syllables.joinToString("") {
-                    (it?.callGetter("getText") as? String).orEmpty()
-                }
-                AmllLyricAnnotation(
-                    start = start,
-                    end = end,
-                    text = text,
-                    generated = annotation.callGetter("getGenerated") == true
-                )
-            }
+            val mapped = annotations.mapNotNull(::readAnnotation)
+            val words = (line.callGetter("getWords") as? List<*>)?.mapNotNull(::readWord).orEmpty()
+            val displayRuby = displayRubyRows?.getOrNull(index)
+                ?: projectAmllDisplayRuby(words, mapped)
+            val romanizationSyllables = (line.callGetter("getRomanizationSyllables") as? List<*>)
+                ?.mapNotNull(::readSyllable).orEmpty()
             AmllPreparedLine(
                 startMs = (line.callGetter("getStartMs") as? Number)?.toLong() ?: 0L,
                 endMs = (line.callGetter("getEndMs") as? Number)?.toLong() ?: 0L,
                 original = original,
                 annotations = mapped,
                 translation = line.callGetter("getTranslation") as? String ?: "",
-                romanization = line.callGetter("getRomanization") as? String ?: ""
+                romanization = line.callGetter("getRomanization") as? String ?: "",
+                displayRuby = displayRuby,
+                romanizationSyllables = romanizationSyllables,
+                romanizationAbove = line.callGetter("getRomanizationAbove") == true,
+                words = words
             )
         }
         return AmllPreparedLyrics(trackKey = trackKey, lines = projected, display = display)
+    }
+
+    private fun readDisplayRubyRows(document: Any, expectedLines: Int): List<List<AmllLyricAnnotation>>? {
+        val method = document.javaClass.declaredMethods.firstOrNull { candidate ->
+            candidate.name.startsWith("displayLines\$") &&
+                candidate.parameterTypes.size == 1 &&
+                candidate.parameterTypes[0] == String::class.java
+        } ?: return null
+        return runCatching {
+            if (!method.trySetAccessible()) return@runCatching null
+            val rows = method.invoke(document, "zh-CN") as? List<*> ?: return@runCatching null
+            if (rows.size != expectedLines) return@runCatching null
+            rows.map { row ->
+                val ruby = (row ?: return@runCatching null).callGetter("getRuby") as? List<*>
+                    ?: return@runCatching null
+                ruby.mapNotNull(::readAnnotation)
+            }
+        }.getOrNull()
+    }
+
+    private fun readAnnotation(value: Any?): AmllLyricAnnotation? {
+        val annotation = value ?: return null
+        val start = (annotation.callGetter("getStart") as? Number)?.toInt() ?: return null
+        val end = (annotation.callGetter("getEnd") as? Number)?.toInt() ?: return null
+        val rawSyllables = annotation.callGetter("getSyllables") as? List<*> ?: emptyList<Any>()
+        val syllables = rawSyllables.mapNotNull(::readSyllable)
+        return AmllLyricAnnotation(
+            start = start,
+            end = end,
+            text = syllables.joinToString("") { it.text },
+            generated = annotation.callGetter("getGenerated") == true,
+            syllables = syllables,
+            distribute = annotation.callGetter("getDistribute") == true
+        )
+    }
+
+    private fun readSyllable(value: Any?): AmllSyllable? {
+        val syllable = value ?: return null
+        val text = syllable.callGetter("getText") as? String ?: return null
+        return AmllSyllable(
+            text = text,
+            startMs = (syllable.callGetter("getStartMs") as? Number)?.toLong() ?: 0L,
+            endMs = (syllable.callGetter("getEndMs") as? Number)?.toLong() ?: 0L,
+            timed = syllable.callGetter("getTimed") == true
+        )
+    }
+
+    private fun readWord(value: Any?): AmllPreparedWord? {
+        val word = value ?: return null
+        val text = word.callGetter("getText") as? String ?: return null
+        val ruby = word.callGetter("getRuby") as? String ?: ""
+        val syllables = (word.callGetter("getRubySyllables") as? List<*>)
+            ?.mapNotNull(::readSyllable).orEmpty()
+        return AmllPreparedWord(text = text, ruby = ruby, rubySyllables = syllables)
     }
 
     private fun Any.callGetter(name: String): Any? =

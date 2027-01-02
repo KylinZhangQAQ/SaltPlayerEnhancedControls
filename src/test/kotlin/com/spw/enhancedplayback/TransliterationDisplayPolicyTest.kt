@@ -236,8 +236,8 @@ class TransliterationDisplayPolicyTest {
             amllRomanization = "amll-authored",
             hostNativeRuby = hostRuby("夜に", "host-native")
         )
-        val authored = generated.copy(amllGeneratedRomanization = null)
-        val noAmll = authored.copy(amllRomanization = null)
+        val authored = generated.copy(amllGeneratedRomanization = null, amllDisplayedRomanization = "amll-authored")
+        val noAmll = authored.copy(amllRomanization = null, amllDisplayedRomanization = null)
         assertEquals("generated", preview(generated, cfg(), amllOn).rows.last().text)
         assertEquals("amll-authored", preview(authored, cfg(), amllOn).rows.last().text)
         val noAmllPreview = preview(noAmll, cfg(), amllOn)

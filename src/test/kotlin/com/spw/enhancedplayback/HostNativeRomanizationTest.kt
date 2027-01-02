@@ -533,10 +533,21 @@ class HostNativeRomanizationTest {
         assertEquals(1, withAmll.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
         // AMLL 来源下宿主字段即使完整存在也完全不参与选择。
         assertEquals(withAmll.rows, preview(listOf(base.copy(hostNativeRuby = null)), 2_000L, context = amllOn).rows)
-        assertEquals("amll authored", preview(listOf(base.copy(amllGeneratedRomanization = null)), 2_000L, context = amllOn).rows.last().text)
+        assertEquals(
+            "amll authored",
+            preview(
+                listOf(base.copy(amllGeneratedRomanization = null, amllDisplayedRomanization = "amll authored")),
+                2_000L,
+                context = amllOn
+            ).rows.last().text
+        )
 
         // AMLL 没有 generated/authored 时无罗马音，宿主原生和上游 transliteration 均不得补位。
-        val noAmllFields = base.copy(amllGeneratedRomanization = null, amllRomanization = null)
+        val noAmllFields = base.copy(
+            amllGeneratedRomanization = null,
+            amllRomanization = null,
+            amllDisplayedRomanization = null
+        )
         val noAmllRows = preview(listOf(noAmllFields), 2_000L, context = amllOn).rows
         assertEquals(listOf(original, "今天是晴天"), noAmllRows.map { it.text })
         assertTrue(noAmllRows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })
@@ -601,7 +612,11 @@ class HostNativeRomanizationTest {
         assertEquals(1, comboAmll.rows.count { it.kind == LyricPreviewRowKind.TRANSLITERATION })
 
         // D：AMLL 启用但没有任何 AMLL 罗马音，即使宿主完整生成也不得显示宿主结果。
-        val amllNoRoman = withAmll.copy(amllGeneratedRomanization = null, amllRomanization = null)
+        val amllNoRoman = withAmll.copy(
+            amllGeneratedRomanization = null,
+            amllRomanization = null,
+            amllDisplayedRomanization = null
+        )
         val noRomanRows = preview(listOf(amllNoRoman), 2_000L, context = amllOn).rows
         assertEquals(listOf(original, "今天是晴天"), noRomanRows.map { it.text })
         assertTrue(noRomanRows.none { it.kind == LyricPreviewRowKind.TRANSLITERATION })

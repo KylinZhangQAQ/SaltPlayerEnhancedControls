@@ -39,6 +39,9 @@ data class LyricLine(
     // AMLL 已完成角色分类的译文与标记；仅用于校正上游合并副文本的角色，不删除 raw 字段。
     val amllTranslation: String? = null,
     val amllRolesResolved: Boolean = false,
+    // AMLL 大屏实际使用的罗马音投影：含 generated/authored ruby、word-level ruby 与可见行级辅助音译。
+    // 生产路径由 AMLL attach 写入；默认仅兼容直接构造旧 AMLL 字段的调用方，不参与宿主/上游回退。
+    val amllDisplayedRomanization: String? = amllGeneratedRomanization ?: amllRomanization,
     // Salt Player 宿主原生日文罗马音（只读投影），独立于 AMLL 与上游显式 transliteration 保存。
     val hostNativeRuby: HostNativeRuby? = null
 )
